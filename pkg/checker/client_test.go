@@ -353,7 +353,11 @@ func TestClient_FileProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(proxyDir)}).String()
+	proxyPath := filepath.ToSlash(proxyDir)
+	if !strings.HasPrefix(proxyPath, "/") {
+		proxyPath = "/" + proxyPath
+	}
+	fileURL := (&url.URL{Scheme: "file", Path: proxyPath}).String()
 	client := NewClient(WithProxyURLs([]string{fileURL}))
 	defer client.Close()
 
