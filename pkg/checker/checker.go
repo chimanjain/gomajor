@@ -58,7 +58,10 @@ func (c *Client) FindLatestMajor(ctx context.Context, basePath string, currentMa
 		var waveUncached [ProbeWaveSize]int
 		uncachedCount := 0
 
-		for j := range waveLen {
+		for j := range waveResults {
+			if j >= waveLen {
+				break
+			}
 			cand := probeBase + 1 + offset + j
 			candPath := modpath.NextMajorPath(basePath, cand, sep)
 			if verVal, ok := c.latestCache.Load(candPath); ok {
@@ -93,8 +96,10 @@ func (c *Client) FindLatestMajor(ctx context.Context, basePath string, currentMa
 			_ = g.Wait()
 		}
 
-		for j := range waveLen {
-			res := waveResults[j]
+		for j, res := range waveResults {
+			if j >= waveLen {
+				break
+			}
 			if res.ok {
 				latestMajor, latestPath, latestVer = res.major, res.path, res.ver
 				consecutiveMisses = 0

@@ -85,7 +85,6 @@ type fetchCandidateResult struct {
 	content []byte
 	url     string
 	status  int
-	err     error
 }
 
 func raceCandidateURLs(ctx context.Context, client *http.Client, urls []string, withAuth bool, token string) (fetchCandidateResult, bool, []int, error) {
