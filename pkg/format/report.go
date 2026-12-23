@@ -1,6 +1,8 @@
 package format
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -47,23 +49,59 @@ func PrintMultiJSONResults(w io.Writer, results []model.SourceResult) error {
 	return encoder.Encode(outputData)
 }
 
-func safeWriteReportFile(cleanPath string, data []byte) error {
-	if fi, err := os.Lstat(cleanPath); err == nil && (fi.Mode()&os.ModeSymlink != 0) {
-		return fmt.Errorf("refusing to write report to symlink: %s", cleanPath)
-	}
-
+func openReportDirRoot(cleanPath string) (*os.Root, error) {
 	dir := filepath.Dir(cleanPath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
+	if filepath.IsAbs(cleanPath) {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, err
+		}
+		return os.OpenRoot(dir)
 	}
 
-	tmpFile, err := os.CreateTemp(dir, ".gomajor-report-*.tmp")
+	cwdRoot, err := os.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cwdRoot.Close() }()
+
+	if dir != "." {
+		if err := cwdRoot.MkdirAll(dir, 0o750); err != nil {
+			return nil, err
+		}
+	}
+	return cwdRoot.OpenRoot(dir)
+}
+
+func randomTempReportName() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return ".gomajor-report-" + hex.EncodeToString(b[:]) + ".tmp", nil
+}
+
+func safeWriteReportFile(cleanPath string, data []byte) error {
+	dirRoot, err := openReportDirRoot(cleanPath)
 	if err != nil {
 		return err
 	}
-	tmpName := tmpFile.Name()
+	defer func() { _ = dirRoot.Close() }()
+
+	base := filepath.Base(cleanPath)
+	if fi, err := dirRoot.Lstat(base); err == nil && (fi.Mode()&os.ModeSymlink != 0) {
+		return fmt.Errorf("refusing to write report to symlink: %s", cleanPath)
+	}
+
+	tmpName, err := randomTempReportName()
+	if err != nil {
+		return err
+	}
+	tmpFile, err := dirRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
 	defer func() {
-		_ = os.Remove(tmpName)
+		_ = dirRoot.Remove(tmpName)
 	}()
 
 	if _, err := tmpFile.Write(data); err != nil {
@@ -73,19 +111,16 @@ func safeWriteReportFile(cleanPath string, data []byte) error {
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return err
-	}
 
 	// Double check before atomic rename to ensure target wasn't replaced with symlink
-	if fi, err := os.Lstat(cleanPath); err == nil && (fi.Mode()&os.ModeSymlink != 0) {
+	if fi, err := dirRoot.Lstat(base); err == nil && (fi.Mode()&os.ModeSymlink != 0) {
 		return fmt.Errorf("refusing to write report to symlink: %s", cleanPath)
 	}
 
-	err = os.Rename(tmpName, cleanPath)
+	err = dirRoot.Rename(tmpName, base)
 	if err != nil && runtime.GOOS == "windows" {
-		_ = os.Remove(cleanPath)
-		err = os.Rename(tmpName, cleanPath)
+		_ = dirRoot.Remove(base)
+		err = dirRoot.Rename(tmpName, base)
 	}
 	return err
 }

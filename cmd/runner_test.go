@@ -348,4 +348,20 @@ func TestRunner(t *testing.T) {
 			t.Error("expected OnProgress callback to be called at least once")
 		}
 	})
+
+	t.Run("ProgressWriterClearsActiveLine", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw := &progressWriter{w: &buf}
+		pw.update("\rChecking dependencies... [1/2]", false)
+		_, err := pw.Write([]byte("WARN something happened\n"))
+		if err != nil {
+			t.Fatalf("pw.Write failed: %v", err)
+		}
+		pw.update("\rChecking dependencies... [2/2]\n", true)
+
+		got := buf.String()
+		if !strings.Contains(got, "\r\033[KWARN something happened\n") {
+			t.Errorf("expected progress line to be cleared before log output, got %q", got)
+		}
+	})
 }

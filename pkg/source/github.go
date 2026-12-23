@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,77 +41,35 @@ func FetchGithubModWithResolver(ctx context.Context, client *http.Client, pathOr
 	// GitHub domains to prevent leaking tokens to untrusted third-party hosts.
 	tokenSourceHost := resolveTokenHost(parsedURL)
 
-	if len(urls) == 1 {
-		u := urls[0]
-		sendToken := token != "" && shouldSendToken(u, tokenSourceHost)
-		content, err := fetchSingleURL(ctx, client, u, sendToken, token)
-		if err == nil {
-			return content, u, nil
-		}
-		return nil, "", fmt.Errorf("failed to fetch go.mod from candidates [%s]: %s", SanitizeURL(u), SanitizeURL(err.Error()))
+	// Attempt unauthenticated requests across all candidates first so public
+	// repositories (including those defaulting to master) never transmit tokens.
+	res, ok, statuses, lastErr := raceCandidateURLs(ctx, client, urls, false, "")
+	if ok {
+		return res.content, res.url, nil
+	}
+	if ctx.Err() != nil {
+		return nil, "", ctx.Err()
 	}
 
-	type fetchResult struct {
-		index   int
-		content []byte
-		url     string
-		err     error
-	}
-
-	cCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	resChan := make(chan fetchResult, len(urls))
-	for i, u := range urls {
-		go func(idx int, targetURL string) {
-			sendToken := token != "" && shouldSendToken(targetURL, tokenSourceHost)
-			content, err := fetchSingleURL(cCtx, client, targetURL, sendToken, token)
-			resChan <- fetchResult{index: idx, content: content, url: targetURL, err: err}
-		}(i, u)
-	}
-
-	finished := make([]bool, len(urls))
-	var bestResult fetchResult
-	bestSuccessIdx := -1
-	var lastErr error
-
-	for range len(urls) {
-		select {
-		case res := <-resChan:
-			finished[res.index] = true
-			if res.err == nil {
-				if bestSuccessIdx == -1 || res.index < bestSuccessIdx {
-					bestSuccessIdx = res.index
-					bestResult = res
-				}
-			} else {
-				lastErr = res.err
+	if token != "" {
+		var authURLs []string
+		for i, u := range urls {
+			if (statuses[i] == http.StatusUnauthorized || statuses[i] == http.StatusForbidden || statuses[i] == http.StatusNotFound) && shouldSendToken(u, tokenSourceHost) {
+				authURLs = append(authURLs, u)
 			}
-
-			// If we have a successful candidate, check whether all higher-priority
-			// (lower-indexed) candidates have finished. If so, no higher-priority candidate
-			// can arrive, so we can commit to this result immediately.
-			if bestSuccessIdx != -1 {
-				higherPriorityPending := false
-				for j := 0; j < bestSuccessIdx; j++ {
-					if !finished[j] {
-						higherPriorityPending = true
-						break
-					}
-				}
-				if !higherPriorityPending {
-					cancel()
-					return bestResult.content, bestResult.url, nil
-				}
-			}
-		case <-ctx.Done():
-			return nil, "", ctx.Err()
 		}
-	}
-
-	if bestSuccessIdx != -1 {
-		cancel()
-		return bestResult.content, bestResult.url, nil
+		if len(authURLs) > 0 {
+			resAuth, okAuth, _, errAuth := raceCandidateURLs(ctx, client, authURLs, true, token)
+			if okAuth {
+				return resAuth.content, resAuth.url, nil
+			}
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			if errAuth != nil {
+				lastErr = errAuth
+			}
+		}
 	}
 
 	sanitizedUrls := make([]string, len(urls))
@@ -121,6 +78,62 @@ func FetchGithubModWithResolver(ctx context.Context, client *http.Client, pathOr
 	}
 	// lastErr is always non-nil here: len(urls) > 0 and every attempt failed.
 	return nil, "", fmt.Errorf("failed to fetch go.mod from candidates %v: %s", sanitizedUrls, SanitizeURL(lastErr.Error()))
+}
+
+type fetchCandidateResult struct {
+	index   int
+	content []byte
+	url     string
+	status  int
+	err     error
+}
+
+func raceCandidateURLs(ctx context.Context, client *http.Client, urls []string, withAuth bool, token string) (fetchCandidateResult, bool, []int, error) {
+	statuses := make([]int, len(urls))
+	if len(urls) == 1 {
+		content, status, err := doFetchURL(ctx, client, urls[0], withAuth, token)
+		statuses[0] = status
+		if err == nil {
+			return fetchCandidateResult{index: 0, content: content, url: urls[0], status: status}, true, statuses, nil
+		}
+		return fetchCandidateResult{}, false, statuses, err
+	}
+
+	cCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type candidateOutcome struct {
+		content []byte
+		status  int
+		err     error
+		done    chan struct{}
+	}
+	outcomes := make([]candidateOutcome, len(urls))
+	for i, targetURL := range urls {
+		ch := make(chan struct{})
+		outcomes[i].done = ch
+		go func(idx int, u string) {
+			defer close(ch)
+			outcomes[idx].content, outcomes[idx].status, outcomes[idx].err = doFetchURL(cCtx, client, u, withAuth, token)
+		}(i, targetURL)
+	}
+
+	var lastErr error
+	for i, u := range urls {
+		select {
+		case <-outcomes[i].done:
+		case <-ctx.Done():
+			return fetchCandidateResult{}, false, statuses, ctx.Err()
+		}
+		statuses[i] = outcomes[i].status
+		if outcomes[i].err == nil {
+			cancel()
+			return fetchCandidateResult{index: i, content: outcomes[i].content, url: u, status: outcomes[i].status}, true, statuses, nil
+		}
+		lastErr = outcomes[i].err
+	}
+
+	return fetchCandidateResult{}, false, statuses, lastErr
 }
 
 // getGithubRawURLs normalizes a GitHub path or URL into candidate raw URL(s).
@@ -139,7 +152,13 @@ func getGithubRawURLs(input string) []string {
 		}
 
 		if strings.Contains(u.Host, "raw.githubusercontent.com") {
-			return []string{input}
+			if strings.EqualFold(u.Scheme, "http") {
+				u.Scheme = "https"
+			}
+			// Strip embedded credentials so unauthenticated attempts never send Basic auth
+			// and resolved Source URLs never retain raw secrets.
+			u.User = nil
+			return []string{u.String()}
 		}
 
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -147,6 +166,12 @@ func getGithubRawURLs(input string) []string {
 			owner, repo := parts[0], strings.TrimSuffix(parts[1], ".git")
 			if len(parts) >= 5 && parts[2] == "blob" {
 				return []string{fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s/%s", owner, repo, parts[3], strings.Join(parts[4:], "/"))}
+			}
+			if len(parts) >= 4 && parts[2] == "tree" {
+				if len(parts) == 4 {
+					return []string{fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s/go.mod", owner, repo, parts[3])}
+				}
+				return []string{fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s/%s/go.mod", owner, repo, parts[3], strings.Join(parts[4:], "/"))}
 			}
 			return rawModCandidates(owner, repo)
 		}
@@ -239,69 +264,22 @@ func urlHostMatches(targetURL, wantHost string) bool {
 	return err == nil && strings.EqualFold(u.Hostname(), wantHost)
 }
 
-func fetchSingleURL(ctx context.Context, client *http.Client, u string, sendToken bool, token string) ([]byte, error) {
-	if client == nil {
-		client = http.DefaultClient
+func doFetchURL(ctx context.Context, client *http.Client, u string, withAuth bool, token string) ([]byte, int, error) {
+	var headers http.Header
+	if withAuth && token != "" {
+		headers = http.Header{}
+		if strings.Contains(token, " ") {
+			headers.Set("Authorization", token)
+		} else {
+			headers.Set("Authorization", "token "+token)
+		}
 	}
 
-	doFetch := func(withAuth bool) ([]byte, int, error) {
-		baseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		if withAuth && sendToken && token != "" {
-			if strings.Contains(token, " ") {
-				baseReq.Header.Set("Authorization", token)
-			} else {
-				baseReq.Header.Set("Authorization", "token "+token)
-			}
-		}
-
-		var lastStatus int
-		operation := func() ([]byte, error) {
-			req := baseReq.Clone(ctx)
-
-			resp, err := client.Do(req)
-			if err != nil {
-				return nil, err
-			}
-			defer func() {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				_ = resp.Body.Close()
-			}()
-
-			lastStatus = resp.StatusCode
-			if resp.StatusCode == http.StatusOK {
-				return io.ReadAll(io.LimitReader(resp.Body, config.GitHubModMaxBytes))
-			}
-
-			errStatus := fmt.Errorf("HTTP status %d: %s", resp.StatusCode, resp.Status)
-			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
-				return nil, retry.Permanent(errStatus)
-			}
-			return nil, errStatus
-		}
-
-		body, err := retry.Do(ctx, uint(config.HTTPMaxRetries), config.HTTPRetryInitialDelay, operation)
-		return body, lastStatus, err
-	}
-
-	// Attempt unauthenticated request first to avoid transmitting credentials on
-	// public repositories. If the unauthenticated request returns 401 Unauthorized
-	// or 404 Not Found (private repo), retry with authentication.
-	if sendToken && token != "" {
-		body, status, err := doFetch(false)
-		if err == nil {
-			return body, nil
-		}
-		if status == http.StatusUnauthorized || status == http.StatusNotFound {
-			bodyAuth, _, errAuth := doFetch(true)
-			return bodyAuth, errAuth
-		}
-		return nil, err
-	}
-
-	body, _, err := doFetch(false)
-	return body, err
+	return retry.FetchBytes(ctx, u, retry.FetchOptions{
+		Client:       client,
+		MaxBytes:     config.GitHubModMaxBytes,
+		MaxRetries:   uint(config.HTTPMaxRetries),
+		InitialDelay: config.HTTPRetryInitialDelay,
+		Headers:      headers,
+	})
 }

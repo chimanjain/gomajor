@@ -32,9 +32,13 @@ type candResult struct {
 	ok    bool
 }
 
+// ProbeWaveSize is the number of consecutive candidate major versions probed
+// per wave in FindLatestMajor. Probing stops early when an entire wave misses.
+const ProbeWaveSize = 2
+
 // FindLatestMajor probes the Go proxy for higher major versions beyond currentMajor,
-// up to a configurable ceiling. It returns the highest major version found and
-// the module path for it. Candidate major versions are probed concurrently.
+// up to a configurable ceiling. It probes in small concurrent waves and stops early
+// after ProbeWaveSize consecutive misses, returning the highest major version found.
 func (c *Client) FindLatestMajor(ctx context.Context, basePath string, currentMajor int, maxProbe int, sep string) (latestMajor int, latestPath string, latestVer string) {
 	latestMajor = currentMajor
 	latestPath = modpath.NextMajorPath(basePath, currentMajor, sep)
@@ -42,46 +46,68 @@ func (c *Client) FindLatestMajor(ctx context.Context, basePath string, currentMa
 		return latestMajor, latestPath, latestVer
 	}
 
-	results := make([]candResult, maxProbe)
-	var uncachedIndices []int
-	for i := range maxProbe {
-		cand := currentMajor + 1 + i
-		candPath := modpath.NextMajorPath(basePath, cand, sep)
-		if verVal, ok := c.latestCache.Load(candPath); ok {
-			vStr, _ := verVal.(string)
-			results[i] = candResult{major: cand, path: candPath, ver: vStr, ok: vStr != ""}
-		} else {
-			results[i] = candResult{major: cand, path: candPath}
-			uncachedIndices = append(uncachedIndices, i)
+	probeBase := currentMajor
+	if probeBase == 0 && sep == "/" {
+		probeBase = 1
+	}
+
+	consecutiveMisses := 0
+	for offset := 0; offset < maxProbe; offset += ProbeWaveSize {
+		waveLen := min(ProbeWaveSize, maxProbe-offset)
+		var waveResults [ProbeWaveSize]candResult
+		var waveUncached [ProbeWaveSize]int
+		uncachedCount := 0
+
+		for j := range waveLen {
+			cand := probeBase + 1 + offset + j
+			candPath := modpath.NextMajorPath(basePath, cand, sep)
+			if verVal, ok := c.latestCache.Load(candPath); ok {
+				vStr, _ := verVal.(string)
+				waveResults[j] = candResult{major: cand, path: candPath, ver: vStr, ok: vStr != ""}
+			} else {
+				waveResults[j] = candResult{major: cand, path: candPath}
+				waveUncached[uncachedCount] = j
+				uncachedCount++
+			}
+		}
+
+		if uncachedCount == 1 {
+			idx := waveUncached[0]
+			ver, ok := c.latestVersion(ctx, waveResults[idx].path)
+			waveResults[idx].ver = ver
+			waveResults[idx].ok = ok
+		} else if uncachedCount > 1 {
+			g, gCtx := errgroup.WithContext(ctx)
+			for k := range uncachedCount {
+				idx := waveUncached[k]
+				g.Go(func() error {
+					if gCtx.Err() != nil {
+						return gCtx.Err()
+					}
+					ver, ok := c.latestVersion(gCtx, waveResults[idx].path)
+					waveResults[idx].ver = ver
+					waveResults[idx].ok = ok
+					return nil
+				})
+			}
+			_ = g.Wait()
+		}
+
+		for j := range waveLen {
+			res := waveResults[j]
+			if res.ok {
+				latestMajor, latestPath, latestVer = res.major, res.path, res.ver
+				consecutiveMisses = 0
+			} else {
+				consecutiveMisses++
+			}
+		}
+
+		if consecutiveMisses >= ProbeWaveSize {
+			break
 		}
 	}
 
-	if len(uncachedIndices) == 1 {
-		idx := uncachedIndices[0]
-		ver, ok := c.latestVersion(ctx, results[idx].path)
-		results[idx].ver = ver
-		results[idx].ok = ok
-	} else if len(uncachedIndices) > 1 {
-		g, gCtx := errgroup.WithContext(ctx)
-		for _, idx := range uncachedIndices {
-			g.Go(func() error {
-				if gCtx.Err() != nil {
-					return gCtx.Err()
-				}
-				ver, ok := c.latestVersion(gCtx, results[idx].path)
-				results[idx].ver = ver
-				results[idx].ok = ok
-				return nil
-			})
-		}
-		_ = g.Wait()
-	}
-
-	for _, res := range results {
-		if res.ok {
-			latestMajor, latestPath, latestVer = res.major, res.path, res.ver
-		}
-	}
 	return latestMajor, latestPath, latestVer
 }
 
@@ -89,8 +115,12 @@ func (c *Client) FindLatestMajor(ctx context.Context, basePath string, currentMa
 func (c *Client) Check(ctx context.Context, modPath, modVersion string, maxProbe int) ModuleInfo {
 	basePath, currentMajor, sep := modpath.ParseModulePath(modPath)
 	if semver.IsValid(modVersion) {
-		if mv, err := strconv.Atoi(strings.TrimPrefix(semver.Major(modVersion), "v")); err == nil && mv > currentMajor {
-			currentMajor = mv
+		if mv, err := strconv.Atoi(strings.TrimPrefix(semver.Major(modVersion), "v")); err == nil {
+			if mv == 0 && currentMajor == 1 && sep == "/" {
+				currentMajor = 0
+			} else if mv > currentMajor {
+				currentMajor = mv
+			}
 		}
 	}
 
@@ -113,12 +143,29 @@ func (c *Client) Check(ctx context.Context, modPath, modVersion string, maxProbe
 
 	checkMinor := func() {
 		if lm, ok := c.latestVersion(ctx, modPath); ok && lm != "" && semver.Compare(lm, modVersion) > 0 {
+			// For v0 modules using slash paths, a v1.x release on the same path is a major semver transition, not a minor update.
+			if currentMajor == 0 && sep == "/" && semver.Major(lm) != "v0" {
+				return
+			}
 			info.LatestMinorVersion, info.HasMinorUpdate = lm, true
 		}
 	}
 	checkMajor := func() {
-		info.LatestMajor, info.LatestMajorPath, info.LatestMajorVersion = c.FindLatestMajor(ctx, basePath, currentMajor, maxProbe, sep)
-		info.HasUpdate = info.LatestMajor > currentMajor
+		maj, path, ver := c.FindLatestMajor(ctx, basePath, currentMajor, maxProbe, sep)
+		if maj > currentMajor {
+			info.LatestMajor, info.LatestMajorPath, info.LatestMajorVersion = maj, path, ver
+			info.HasUpdate = true
+			return
+		}
+		// v0 -> v1 remains on the un-suffixed module path when sep == "/"; check @latest for a v1 release.
+		if currentMajor == 0 && sep == "/" {
+			if lm, ok := c.latestVersion(ctx, modPath); ok && lm != "" && semver.Major(lm) == "v1" {
+				info.LatestMajor = 1
+				info.LatestMajorPath = modPath
+				info.LatestMajorVersion = lm
+				info.HasUpdate = true
+			}
+		}
 	}
 
 	var wg sync.WaitGroup

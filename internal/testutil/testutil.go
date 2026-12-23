@@ -3,10 +3,12 @@ package testutil
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -16,6 +18,20 @@ type RoundTripFunc func(req *http.Request) (*http.Response, error)
 // RoundTrip executes the wrapped function.
 func (f RoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+// NewMockHTTPClient creates an *http.Client backed by RoundTripFunc that returns
+// the status code and string body produced by fn.
+func NewMockHTTPClient(fn func(req *http.Request) (int, string)) *http.Client {
+	return &http.Client{
+		Transport: RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			status, body := fn(req)
+			return &http.Response{
+				StatusCode: status,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
 }
 
 // WriteModFile writes a go.mod file with content into dir and returns its path.

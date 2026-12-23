@@ -137,12 +137,12 @@ GoMajor respects standard Go environment variables to ensure compatibility, priv
 
 - `GOPROXY`: Specifies the Go module proxy URL (defaults to `https://proxy.golang.org`).
 - `GOPRIVATE` / `GONOPROXY`: Comma-separated list of glob patterns for private module paths. GoMajor automatically bypasses public proxy queries for matching private dependencies, preventing internal package names from leaking to public proxies and avoiding query timeouts.
-- `GITHUB_TOKEN` / `GITHUB_PAT`: Personal Access Token used to authenticate raw `go.mod` requests for private GitHub repositories. Alternatively, credentials can be embedded directly in the repository URL (e.g., `https://<token>@github.com/owner/repo`).
+- `GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_PAT`: Personal Access Token used to authenticate raw `go.mod` requests for private GitHub repositories. Alternatively, credentials can be embedded directly in the repository URL (e.g., `https://<token>@github.com/owner/repo`).
 
 Additionally, GoMajor includes robust security defenses:
 
 - **Credential Sanitization:** Automatically sanitizes user credentials and tokens from remote source URLs in CLI output and exported JSON/YAML reports (replacing them with `redacted`).
-- **Remote Size Protection:** Limits remote `go.mod` downloads to a maximum of 10MB to protect against potential memory exhaustion attacks (e.g., zip bombs).
+- **Remote Size Protection:** Limits local and remote `go.mod` reads to 5MB and Go module proxy responses to 10MB to protect against memory exhaustion attacks.
 
 ---
 

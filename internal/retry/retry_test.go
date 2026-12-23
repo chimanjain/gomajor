@@ -3,6 +3,9 @@ package retry
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -120,4 +123,110 @@ func BenchmarkRetryDo_PermanentError(b *testing.B) {
 	for b.Loop() {
 		_, _ = Do(ctx, 3, time.Millisecond, op)
 	}
+}
+
+func TestDo_RetryAfter(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	calls := 0
+	val, err := Do(context.Background(), 2, time.Millisecond, func() (string, error) {
+		calls++
+		if calls == 1 {
+			return "", WithRetryAfter(errors.New("rate limited"), 25*time.Millisecond)
+		}
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if val != "ok" {
+		t.Errorf("got %q, want ok", val)
+	}
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Errorf("expected RetryAfter delay >= 20ms, elapsed = %v", elapsed)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name   string
+		header string
+		wantD  time.Duration
+		wantOK bool
+	}{
+		{"Seconds", "5", 5 * time.Second, true},
+		{"SecondsCapped", "120", maxBackoffInterval, true},
+		{"ZeroSeconds", "0", 0, false},
+		{"NegativeSeconds", "-3", 0, false},
+		{"HTTPDateFuture", "Sun, 06 Dec 2026 12:00:10 GMT", 10 * time.Second, true},
+		{"HTTPDatePast", "Sun, 06 Dec 2026 11:59:50 GMT", 0, false},
+		{"Invalid", "not-a-date", 0, false},
+		{"Empty", "", 0, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, ok := ParseRetryAfter(tt.header, now)
+			if ok != tt.wantOK || d != tt.wantD {
+				t.Errorf("ParseRetryAfter(%q) = (%v, %t), want (%v, %t)", tt.header, d, ok, tt.wantD, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestFetchBytes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RetriesThenSuccessWithHeaders", func(t *testing.T) {
+		t.Parallel()
+		attempts := 0
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			attempts++
+			if req.Header.Get("X-Test") != "val" {
+				t.Errorf("expected X-Test header val, got %q", req.Header.Get("X-Test"))
+			}
+			if attempts == 1 {
+				rw.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = rw.Write([]byte("hello"))
+		}))
+		defer server.Close()
+
+		headers := http.Header{}
+		headers.Set("X-Test", "val")
+		body, status, err := FetchBytes(context.Background(), server.URL, FetchOptions{
+			Client:       server.Client(),
+			MaxBytes:     1024,
+			MaxRetries:   3,
+			InitialDelay: time.Millisecond,
+			Headers:      headers,
+		})
+		if err != nil {
+			t.Fatalf("FetchBytes failed: %v", err)
+		}
+		if status != http.StatusOK || string(body) != "hello" || attempts != 2 {
+			t.Errorf("got (%q, %d, attempts=%d), want (hello, 200, attempts=2)", string(body), status, attempts)
+		}
+	})
+
+	t.Run("BodyTooLarge", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			_, _ = rw.Write([]byte(strings.Repeat("a", 20)))
+		}))
+		defer server.Close()
+
+		_, _, err := FetchBytes(context.Background(), server.URL, FetchOptions{
+			Client:     server.Client(),
+			MaxBytes:   10,
+			MaxRetries: 2,
+		})
+		if !errors.Is(err, ErrBodyTooLarge) {
+			t.Errorf("expected ErrBodyTooLarge, got %v", err)
+		}
+	})
 }

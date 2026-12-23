@@ -8,9 +8,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -76,8 +79,10 @@ func TestDefaultClient(t *testing.T) {
 		{"Default", "", "https://proxy.golang.org", []string{"https://proxy.golang.org"}},
 		{"Custom", "https://myproxy.com", "https://myproxy.com", []string{"https://myproxy.com"}},
 		{"List", "https://proxy1.com,https://proxy2.com,direct", "https://proxy1.com", []string{"https://proxy1.com", "https://proxy2.com"}},
+		{"ListWithOff", "https://proxy1.com,off,https://proxy2.com", "https://proxy1.com", []string{"https://proxy1.com"}},
 		{"Direct", "direct", "https://proxy.golang.org", []string{"https://proxy.golang.org"}},
-		{"Off", "off", "https://proxy.golang.org", []string{"https://proxy.golang.org"}},
+		{"Off", "off", "", nil},
+		{"FileProxy", "file:///tmp/goproxy", "file:///tmp/goproxy", []string{"file:///tmp/goproxy"}},
 	}
 
 	for _, tt := range tests {
@@ -289,5 +294,139 @@ func TestClient_PrivateShortCircuit(t *testing.T) {
 	}
 	if info.Current != "corp.internal/secret/repo/v2" || info.CurrentMajor != 2 {
 		t.Errorf("Unexpected info for private module: %+v", info)
+	}
+}
+
+func TestClient_TransientFailureNotNegativeCached(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	var hits atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if fail.Load() {
+			rw.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v1.2.3"})
+	}))
+	defer server.Close()
+
+	client := &Client{HTTPClient: server.Client(), ProxyBase: server.URL}
+
+	if _, ok := client.latestVersion(context.Background(), "github.com/transient/mod"); ok {
+		t.Fatal("expected initial transient failure to return ok=false")
+	}
+	firstHits := hits.Load()
+	if firstHits == 0 {
+		t.Fatal("expected at least one HTTP attempt")
+	}
+
+	fail.Store(false)
+	ver, ok := client.latestVersion(context.Background(), "github.com/transient/mod")
+	if !ok || ver != "v1.2.3" {
+		t.Fatalf("expected recovery after transient failure, got ver=%q, ok=%t", ver, ok)
+	}
+	if hits.Load() <= firstHits {
+		t.Errorf("expected subsequent call to retry proxy rather than hitting negative cache")
+	}
+}
+
+func TestClient_FileProxy(t *testing.T) {
+	proxyDir := t.TempDir()
+
+	// Module with @latest JSON
+	mod1Dir := filepath.Join(proxyDir, "github.com", "foo", "bar")
+	if err := os.MkdirAll(mod1Dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mod1Dir, "@latest"), []byte(`{"Version":"v1.4.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Module with @v/list only (prefers latest stable over prerelease)
+	mod2VDir := filepath.Join(proxyDir, "github.com", "foo", "bar", "v2", "@v")
+	if err := os.MkdirAll(mod2VDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mod2VDir, "list"), []byte("v2.0.0\nv2.1.0\nv2.2.0-rc.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(proxyDir)}).String()
+	client := NewClient(WithProxyURLs([]string{fileURL}))
+	defer client.Close()
+
+	if len(client.proxyTargets) != 1 || client.proxyTargets[0].root == nil {
+		t.Fatalf("expected pre-opened os.Root in proxyTargets, got %+v", client.proxyTargets)
+	}
+
+	info := client.Check(context.Background(), "github.com/foo/bar", "v1.0.0", 2)
+	if !info.HasMinorUpdate || info.LatestMinorVersion != "v1.4.0" {
+		t.Errorf("expected minor v1.4.0 from file:// @latest, got %+v", info)
+	}
+	if !info.HasUpdate || info.LatestMajor != 2 || info.LatestMajorVersion != "v2.1.0" {
+		t.Errorf("expected major v2.1.0 from file:// @v/list, got %+v", info)
+	}
+
+	if _, ok := client.latestVersion(context.Background(), "github.com/missing/mod"); ok {
+		t.Error("expected missing module on file:// proxy to return false")
+	}
+}
+
+func TestDefaultClient_GoProxyOff_NoRequests(t *testing.T) {
+	t.Setenv("GOPROXY", "off")
+	c := DefaultClient()
+	defer c.Close()
+
+	if !c.proxyOff {
+		t.Fatal("expected proxyOff=true when GOPROXY=off")
+	}
+	if _, ok := c.latestVersion(context.Background(), "github.com/foo/bar"); ok {
+		t.Error("expected latestVersion to return false when GOPROXY=off")
+	}
+}
+
+func TestDefaultClient_CommaVsPipeFallback(t *testing.T) {
+	var p2Hits atomic.Int32
+	p1 := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.WriteHeader(http.StatusBadGateway)
+	}))
+	defer p1.Close()
+
+	p2 := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		p2Hits.Add(1)
+		_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v1.2.3"})
+	}))
+	defer p2.Close()
+
+	// Comma separator: 502 error on p1 should NOT fall back to p2.
+	t.Setenv("GOPROXY", p1.URL+","+p2.URL)
+	cComma := DefaultClient(WithHTTPClient(p1.Client()))
+	defer cComma.Close()
+	if _, ok := cComma.latestVersion(context.Background(), "github.com/foo/comma"); ok {
+		t.Error("expected comma separator not to fall back on 502 error")
+	}
+	if p2Hits.Load() != 0 {
+		t.Errorf("expected 0 hits on p2 with comma separator, got %d", p2Hits.Load())
+	}
+
+	// Pipe separator: 502 error on p1 SHOULD fall back to p2.
+	t.Setenv("GOPROXY", p1.URL+"|"+p2.URL)
+	cPipe := DefaultClient(WithHTTPClient(p1.Client()))
+	defer cPipe.Close()
+	ver, ok := cPipe.latestVersion(context.Background(), "github.com/foo/pipe")
+	if !ok || ver != "v1.2.3" {
+		t.Errorf("expected pipe separator to fall back to p2, got (%q, %t)", ver, ok)
+	}
+}
+
+func TestParseLatestInfoJSON_MissingVersion(t *testing.T) {
+	_, err := parseLatestInfoJSON([]byte(`{}`))
+	if err == nil {
+		t.Fatal("expected error for missing Version field")
+	}
+	if strings.Contains(err.Error(), "%!w") || strings.Contains(err.Error(), "<nil>") {
+		t.Errorf("unexpected nil format artifact in error: %v", err)
 	}
 }

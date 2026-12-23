@@ -57,10 +57,13 @@ func TestSafeCheckRedirect(t *testing.T) {
 }
 
 func TestDefaultTransportTLS(t *testing.T) {
-	tr := defaultTransport()
+	tr := DefaultTransport()
 	httpTr, ok := tr.(*http.Transport)
 	if !ok {
 		t.Fatalf("expected *http.Transport, got %T", tr)
+	}
+	if httpTr.MaxIdleConnsPerHost != config.HTTPMaxIdleConnsPerHost {
+		t.Errorf("expected MaxIdleConnsPerHost %d, got %d", config.HTTPMaxIdleConnsPerHost, httpTr.MaxIdleConnsPerHost)
 	}
 	if httpTr.TLSClientConfig == nil {
 		t.Fatal("expected TLSClientConfig to be configured, got nil")
@@ -119,5 +122,23 @@ func TestWithProxyURLs_InsecureFiltered(t *testing.T) {
 	cAllInsecure := NewClient(WithProxyURLs([]string{"http://169.254.169.254"}))
 	if len(cAllInsecure.ProxyURLs) != 1 || cAllInsecure.ProxyURLs[0] != defaultProxy {
 		t.Errorf("expected fallback to defaultProxy, got %v", cAllInsecure.ProxyURLs)
+	}
+}
+
+func TestIsFileProxyURL(t *testing.T) {
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"file:///tmp/goproxy", true},
+		{"file://localhost/tmp/goproxy", true},
+		{"file://remote-host/share/proxy", false},
+		{"file://", false},
+		{"https://proxy.golang.org", false},
+	}
+	for _, tt := range tests {
+		if got := isFileProxyURL(tt.url); got != tt.want {
+			t.Errorf("isFileProxyURL(%q) = %v, want %v", tt.url, got, tt.want)
+		}
 	}
 }

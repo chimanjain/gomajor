@@ -2,12 +2,13 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"slices"
+	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"github.com/chimanjain/gomajor/pkg/checker"
 	"github.com/chimanjain/gomajor/pkg/config"
@@ -16,15 +17,11 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// DependencyChecker defines the interface required by Engine to inspect module dependencies.
-// It is satisfied by *checker.Client and checker.ModChecker.
-type DependencyChecker interface {
-	Check(ctx context.Context, modPath, modVersion string, maxProbe int) model.DependencyInfo
-	Close()
-}
+// DependencyChecker aliases checker.ModChecker for Engine callers.
+type DependencyChecker = checker.ModChecker
 
 type Options struct {
-	Client           DependencyChecker
+	Client           checker.ModChecker
 	GitHubHTTPClient *http.Client
 	MaxProbe         int
 	CheckAll         bool
@@ -59,10 +56,11 @@ func New(opts Options) *Engine {
 	}
 	opts.MaxProbe = min(opts.MaxProbe, config.MaxAllowedMaxProbe)
 
-	// Run workers up to EngineConcurrencyLimit. Active HTTP requests are
-	// independently bounded by the checker client's semaphore (CheckerConcurrencyLimit),
-	// preventing worker starvation and head-of-line blocking when individual requests stall.
-	limit := config.EngineConcurrencyLimit
+	// Balance worker concurrency against per-dependency probe fan-out
+	// (1 minor + up to ProbeWaveSize concurrent major probes) so we saturate
+	// CheckerConcurrencyLimit without creating thousands of blocked goroutines.
+	probesPerDep := 1 + min(opts.MaxProbe, checker.ProbeWaveSize)
+	limit := max(1, min(config.EngineConcurrencyLimit, config.CheckerConcurrencyLimit/probesPerDep))
 
 	return &Engine{
 		opts:             opts,
@@ -72,6 +70,7 @@ func New(opts Options) *Engine {
 
 func (e *Engine) parseAllProviders(ctx context.Context, providers []source.Provider) ([]source.ParsedSource, error) {
 	parsedSources := make([]source.ParsedSource, len(providers))
+	parseErrs := make([]error, len(providers))
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(config.EngineConcurrencyLimit)
 
@@ -85,7 +84,8 @@ func (e *Engine) parseAllProviders(ctx context.Context, providers []source.Provi
 				if e.opts.Logger != nil {
 					e.opts.Logger.Warn("failed to parse source", "name", provider.Name(), "type", provider.Type(), "error", err)
 				}
-				return nil // Skip this source on error
+				parseErrs[i] = fmt.Errorf("%s (%s): %w", provider.Name(), provider.Type(), err)
+				return nil // Continue parsing remaining sources on partial failure
 			}
 			parsedSources[i] = pSource
 			return nil
@@ -102,6 +102,19 @@ func (e *Engine) parseAllProviders(ctx context.Context, providers []source.Provi
 			validSources = append(validSources, ps)
 		}
 	}
+
+	if len(providers) > 0 && len(validSources) == 0 {
+		var errs []error
+		for _, err := range parseErrs {
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(errs) > 0 {
+			return nil, fmt.Errorf("all sources failed to parse: %w", errors.Join(errs...))
+		}
+	}
+
 	return validSources, nil
 }
 
@@ -122,7 +135,8 @@ func (e *Engine) checkUniqueDeps(ctx context.Context, uniqueKeys []depKey) (map[
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(e.concurrencyLimit)
 
-	var completed atomic.Int32
+	var progressMu sync.Mutex
+	completed := 0
 
 	for i, k := range uniqueKeys {
 		g.Go(func() error {
@@ -132,9 +146,10 @@ func (e *Engine) checkUniqueDeps(ctx context.Context, uniqueKeys []depKey) (map[
 			results[i] = e.opts.Client.Check(gCtx, k.modPath, k.version, e.opts.MaxProbe)
 
 			if e.opts.OnProgress != nil {
-				// #nosec G115
-				c := completed.Add(1)
-				e.opts.OnProgress(int(c), len(uniqueKeys))
+				progressMu.Lock()
+				completed++
+				e.opts.OnProgress(completed, len(uniqueKeys))
+				progressMu.Unlock()
 			}
 			return nil
 		})
@@ -227,23 +242,40 @@ func (e *Engine) RunMultiSources(ctx context.Context, yamlCfg config.YAMLConfig)
 	return e.Run(ctx, providers)
 }
 
-// deduplicateStrings returns in with duplicates removed, preserving order.
+// deduplicateStrings returns a new slice containing the non-empty elements of in
+// with duplicates removed, preserving order and without mutating in.
 func deduplicateStrings(in []string) []string {
-	seen := make(map[string]bool, len(in))
-	return slices.DeleteFunc(in, func(s string) bool {
-		if seen[s] {
-			return true
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
 		}
-		seen[s] = true
-		return false
-	})
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 // normalizeSources deduplicates and normalises both local paths and GitHub repo
 // strings in yamlCfg. GitHub entries support comma/space/tab separation, so
 // each entry is split before deduplication.
 func normalizeSources(yamlCfg *config.YAMLConfig) {
-	yamlCfg.Local = deduplicateStrings(yamlCfg.Local)
+	localClean := make([]string, 0, len(yamlCfg.Local))
+	for _, p := range yamlCfg.Local {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		localClean = append(localClean, filepath.Clean(p))
+	}
+	yamlCfg.Local = deduplicateStrings(localClean)
 
 	var githubParts []string
 	for _, p := range yamlCfg.Github {

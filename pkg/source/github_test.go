@@ -2,7 +2,6 @@ package source
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/chimanjain/gomajor/internal/testutil"
-	"github.com/chimanjain/gomajor/pkg/config"
 )
 
 const githubOwnerRepoURL = "https://github.com/owner/repo"
@@ -57,14 +55,29 @@ func TestGetGithubRawURLs(t *testing.T) {
 			want:  []string{"https://raw.githubusercontent.com/owner/repo/main/go.mod"},
 		},
 		{
-			name:  "http raw url",
+			name:  "http raw url upgraded to https",
 			input: "http://raw.githubusercontent.com/owner/repo/main/go.mod",
-			want:  []string{"http://raw.githubusercontent.com/owner/repo/main/go.mod"},
+			want:  []string{"https://raw.githubusercontent.com/owner/repo/main/go.mod"},
+		},
+		{
+			name:  "raw url with embedded credentials strips userinfo",
+			input: "https://secret-token@raw.githubusercontent.com/owner/repo/main/go.mod",
+			want:  []string{"https://raw.githubusercontent.com/owner/repo/main/go.mod"},
 		},
 		{
 			name:  "github file link",
 			input: "https://github.com/owner/repo/blob/some-branch/go.mod",
 			want:  []string{"https://raw.githubusercontent.com/owner/repo/some-branch/go.mod"},
+		},
+		{
+			name:  "github tree branch link",
+			input: "https://github.com/owner/repo/tree/develop",
+			want:  []string{"https://raw.githubusercontent.com/owner/repo/develop/go.mod"},
+		},
+		{
+			name:  "github tree subdir link",
+			input: "https://github.com/owner/repo/tree/develop/services/api",
+			want:  []string{"https://raw.githubusercontent.com/owner/repo/develop/services/api/go.mod"},
 		},
 		{
 			name:  "github repo link",
@@ -158,33 +171,65 @@ func TestFetchGithubMod(t *testing.T) {
 			setup: func(t *testing.T) (string, []string, *http.Client, func()) {
 				server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 					chunk := make([]byte, 1024*1024)
-					for range 11 {
+					for range 6 {
 						_, _ = rw.Write(chunk)
 					}
 				}))
 				return server.URL, []string{server.URL}, server.Client(), server.Close
 			},
-			wantLen: 5 * config.MB,
+			wantErr: true,
+		},
+		{
+			name: "Auth_TokenRetryOnForbidden",
+			setup: func(t *testing.T) (string, []string, *http.Client, func()) {
+				token := "env-token"
+				t.Setenv("GITHUB_TOKEN", token)
+				customClient := testutil.NewMockHTTPClient(func(req *http.Request) (int, string) {
+					if req.Header.Get("Authorization") != "token "+token {
+						return http.StatusForbidden, "forbidden"
+					}
+					return http.StatusOK, "forbidden-recovered"
+				})
+				return "https://raw.githubusercontent.com/owner/repo/main/go.mod", nil, customClient, func() {}
+			},
+			wantContent: "forbidden-recovered",
+		},
+		{
+			name: "Auth_RawURLWithEmbeddedToken_NoLeakOnUnauthAttempt",
+			setup: func(t *testing.T) (string, []string, *http.Client, func()) {
+				token := "embedded-raw-token"
+				var attempts int
+				customClient := testutil.NewMockHTTPClient(func(req *http.Request) (int, string) {
+					attempts++
+					if attempts == 1 {
+						if req.URL.User != nil {
+							t.Errorf("expected no URL userinfo on initial unauthenticated attempt, got %v", req.URL.User)
+						}
+						if req.Header.Get("Authorization") != "" {
+							t.Errorf("expected no Authorization header on initial unauthenticated attempt, got %q", req.Header.Get("Authorization"))
+						}
+						return http.StatusUnauthorized, "unauthorized"
+					}
+					if req.Header.Get("Authorization") != "token "+token {
+						return http.StatusUnauthorized, "unauthorized"
+					}
+					return http.StatusOK, "raw-token-ok"
+				})
+				return "https://embedded-raw-token@raw.githubusercontent.com/owner/repo/main/go.mod", nil, customClient, func() {}
+			},
+			wantContent: "raw-token-ok",
 		},
 		{
 			name: "Auth_TokenFromEnv_TrustedHost",
 			setup: func(t *testing.T) (string, []string, *http.Client, func()) {
 				token := "env-token"
 				t.Setenv("GITHUB_TOKEN", token)
-				customClient := &http.Client{
-					Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-						if req.Header.Get("Authorization") != "token "+token {
-							return &http.Response{
-								StatusCode: http.StatusUnauthorized,
-								Body:       io.NopCloser(strings.NewReader("unauthorized")),
-							}, nil
-						}
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Body:       io.NopCloser(strings.NewReader("env-ok")),
-						}, nil
-					}),
-				}
+				customClient := testutil.NewMockHTTPClient(func(req *http.Request) (int, string) {
+					if req.Header.Get("Authorization") != "token "+token {
+						return http.StatusUnauthorized, "unauthorized"
+					}
+					return http.StatusOK, "env-ok"
+				})
 				return "https://raw.githubusercontent.com/owner/repo/main/go.mod", nil, customClient, func() {}
 			},
 			wantContent: "env-ok",
@@ -227,20 +272,12 @@ func TestFetchGithubMod(t *testing.T) {
 			name: "Auth_TokenFromURL_GitHubDomainScoping",
 			setup: func(t *testing.T) (string, []string, *http.Client, func()) {
 				token := "url-token-gh"
-				customClient := &http.Client{
-					Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-						if req.Header.Get("Authorization") != "token "+token {
-							return &http.Response{
-								StatusCode: http.StatusUnauthorized,
-								Body:       io.NopCloser(strings.NewReader("unauthorized")),
-							}, nil
-						}
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Body:       io.NopCloser(strings.NewReader("scoped-ok")),
-						}, nil
-					}),
-				}
+				customClient := testutil.NewMockHTTPClient(func(req *http.Request) (int, string) {
+					if req.Header.Get("Authorization") != "token "+token {
+						return http.StatusUnauthorized, "unauthorized"
+					}
+					return http.StatusOK, "scoped-ok"
+				})
 				return "https://url-token-gh@github.com/owner/repo", nil, customClient, func() {}
 			},
 			wantContent: "scoped-ok",
@@ -351,6 +388,24 @@ func TestFetchGithubMod(t *testing.T) {
 			},
 			wantContent:      "master-fallback-ok",
 			wantCandidateIdx: func() *int { i := 1; return &i }(),
+		},
+		{
+			name: "PublicMasterBranch_DoesNotSendToken",
+			setup: func(t *testing.T) (string, []string, *http.Client, func()) {
+				t.Setenv("GITHUB_TOKEN", "secret-token")
+				customClient := testutil.NewMockHTTPClient(func(req *http.Request) (int, string) {
+					if req.Header.Get("Authorization") != "" {
+						t.Errorf("unexpected Authorization header sent for public repo on %s", req.URL.String())
+						return http.StatusBadRequest, "unexpected auth"
+					}
+					if strings.Contains(req.URL.Path, "/master/") {
+						return http.StatusOK, "public-master-ok"
+					}
+					return http.StatusNotFound, "not found"
+				})
+				return "owner/repo", nil, customClient, func() {}
+			},
+			wantContent: "public-master-ok",
 		},
 	}
 
