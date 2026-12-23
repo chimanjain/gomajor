@@ -75,6 +75,38 @@ func TestConstants(t *testing.T) {
 	if HTTPMaxRetries != 3 {
 		t.Errorf("HTTPMaxRetries = %d, want 3", HTTPMaxRetries)
 	}
+	if HTTPMaxIdleConns != 100 || HTTPMaxIdleConnsPerHost != 100 {
+		t.Errorf("HTTPMaxIdleConns/PerHost = (%d, %d), want (100, 100)", HTTPMaxIdleConns, HTTPMaxIdleConnsPerHost)
+	}
+	if LocalModMaxBytes != 5*MB {
+		t.Errorf("LocalModMaxBytes = %d, want %d", LocalModMaxBytes, 5*MB)
+	}
+}
+
+func TestConfig_IsSingleMode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		cfg  *Config
+		want bool
+	}{
+		{name: "NilConfig", cfg: nil, want: true},
+		{name: "EmptyConfig", cfg: &Config{}, want: true},
+		{name: "DefaultConfig", cfg: DefaultConfig(), want: true},
+		{name: "WithModFilePathOnly", cfg: &Config{ModFilePath: "sub/go.mod"}, want: true},
+		{name: "HasConfigPath", cfg: &Config{ConfigPath: "gomajor.yaml"}, want: false},
+		{name: "HasGitHubRepos", cfg: &Config{GitHubRepos: []string{"owner/repo"}}, want: false},
+		{name: "HasLocalMods", cfg: &Config{LocalMods: []string{"sub/go.mod"}}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.cfg.IsSingleMode(); got != tt.want {
+				t.Errorf("IsSingleMode() = %t, want %t", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestYAMLConfig_Unmarshal(t *testing.T) {

@@ -80,3 +80,20 @@ func TestExecCommandGoEnv_InvalidKey(t *testing.T) {
 		t.Error("expected error for invalid go env key, got nil")
 	}
 }
+
+func TestExecCommandGoEnv_ValidKey(t *testing.T) {
+	got, err := execCommandGoEnv("GOOS")
+	if err != nil {
+		t.Fatalf("execCommandGoEnv(GOOS) unexpected error: %v", err)
+	}
+	if got == "" {
+		t.Error("execCommandGoEnv(GOOS) returned empty string")
+	}
+}
+
+func TestExecCommandGoEnv_MissingBinary(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if _, err := execCommandGoEnv("GOOS"); err == nil {
+		t.Error("expected error when go binary is missing from PATH")
+	}
+}

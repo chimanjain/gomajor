@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -21,16 +22,21 @@ import (
 )
 
 func TestNormalizeSources(t *testing.T) {
+	origLocal := []string{"./path/to/local", " path/to/local ", "", "path/to/local"}
+	origCopy := append([]string(nil), origLocal...)
 	yamlCfg := &config.YAMLConfig{
-		Local:  []string{"path/to/local", "path/to/local"},
+		Local:  origLocal,
 		Github: []string{"owner/repo1", "owner/repo1, owner/repo2\towner/repo3"},
 	}
 
 	normalizeSources(yamlCfg)
 
-	wantLocal := []string{"path/to/local"}
+	wantLocal := []string{filepath.Join("path", "to", "local")}
 	if !reflect.DeepEqual(yamlCfg.Local, wantLocal) {
 		t.Errorf("yamlCfg.Local = %v, want %v", yamlCfg.Local, wantLocal)
+	}
+	if !reflect.DeepEqual(origLocal, origCopy) {
+		t.Errorf("origLocal mutated in-place: got %v, want %v", origLocal, origCopy)
 	}
 
 	wantGithub := []string{"owner/repo1", "owner/repo2", "owner/repo3"}
@@ -122,24 +128,51 @@ func (e errProvider) Parse(_ context.Context, _ *http.Client) (source.ParsedSour
 }
 
 func TestParseAllProviders_ErrorHandling(t *testing.T) {
-	var logBuf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-	eng := New(Options{Logger: logger})
+	t.Run("AllFailReturnsError", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		eng := New(Options{Logger: logger})
 
-	providers := []source.Provider{
-		errProvider{name: "failing-provider"},
-	}
+		providers := []source.Provider{
+			errProvider{name: "failing-provider"},
+		}
 
-	sources, err := eng.parseAllProviders(context.Background(), providers)
-	if err != nil {
-		t.Fatalf("unexpected error from parseAllProviders: %v", err)
-	}
-	if len(sources) != 0 {
-		t.Errorf("expected 0 sources, got %d", len(sources))
-	}
-	if !bytes.Contains(logBuf.Bytes(), []byte("failed to parse source")) {
-		t.Errorf("expected log warning for failing provider, got: %s", logBuf.String())
-	}
+		sources, err := eng.parseAllProviders(context.Background(), providers)
+		if err == nil {
+			t.Fatal("expected error when all providers fail, got nil")
+		}
+		if len(sources) != 0 {
+			t.Errorf("expected 0 sources, got %d", len(sources))
+		}
+		if !bytes.Contains(logBuf.Bytes(), []byte("failed to parse source")) {
+			t.Errorf("expected log warning for failing provider, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("PartialFailureKeepsValidSources", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		eng := New(Options{Logger: logger})
+
+		dir := t.TempDir()
+		modPath := testutil.WriteModFile(t, dir, "module example.com/ok\ngo 1.21\n")
+
+		providers := []source.Provider{
+			errProvider{name: "failing-provider"},
+			source.NewLocalProvider(modPath),
+		}
+
+		sources, err := eng.parseAllProviders(context.Background(), providers)
+		if err != nil {
+			t.Fatalf("unexpected error on partial failure: %v", err)
+		}
+		if len(sources) != 1 || sources[0].Source != modPath {
+			t.Errorf("expected 1 valid source %q, got %+v", modPath, sources)
+		}
+		if !bytes.Contains(logBuf.Bytes(), []byte("failed to parse source")) {
+			t.Errorf("expected log warning for failing provider, got: %s", logBuf.String())
+		}
+	})
 }
 
 func TestRunMultiSources_GitHubDefaultClient(t *testing.T) {
@@ -217,5 +250,50 @@ func TestRunParsedSources_Deduplication(t *testing.T) {
 
 	if requestCount.Load() != 1 {
 		t.Errorf("Expected exactly 1 request to mock proxy for v2 update probe, got %d", requestCount.Load())
+	}
+}
+
+func TestNew_BalancesConcurrencyWithMaxProbe(t *testing.T) {
+	engOne := New(Options{MaxProbe: 1})
+	if engOne.concurrencyLimit != config.CheckerConcurrencyLimit/2 {
+		t.Errorf("MaxProbe=1 concurrencyLimit = %d, want %d", engOne.concurrencyLimit, config.CheckerConcurrencyLimit/2)
+	}
+
+	engFive := New(Options{MaxProbe: 5})
+	if engFive.concurrencyLimit != config.CheckerConcurrencyLimit/(1+checker.ProbeWaveSize) {
+		t.Errorf("MaxProbe=5 concurrencyLimit = %d, want %d", engFive.concurrencyLimit, config.CheckerConcurrencyLimit/(1+checker.ProbeWaveSize))
+	}
+}
+
+func TestCheckUniqueDeps_OnProgressMonotonic(t *testing.T) {
+	server, opts := setupMockProxy(t)
+	defer server.Close()
+
+	var calls []int
+	opts.OnProgress = func(completed, total int) {
+		calls = append(calls, completed)
+		if total != 4 {
+			t.Errorf("expected total=4, got %d", total)
+		}
+	}
+
+	eng := New(opts)
+	parsed := source.ParsedSource{
+		Source:     "test/go.mod",
+		SourceType: source.Local,
+		Reqs: []*modfile.Require{
+			{Mod: module.Version{Path: "github.com/foo/bar", Version: "v1.0.0"}},
+			{Mod: module.Version{Path: "github.com/foo/baz", Version: "v1.0.0"}},
+			{Mod: module.Version{Path: "github.com/foo/qux", Version: "v1.0.0"}},
+			{Mod: module.Version{Path: "github.com/foo/quux", Version: "v1.0.0"}},
+		},
+	}
+
+	if _, err := eng.RunParsedSources(context.Background(), []source.ParsedSource{parsed}); err != nil {
+		t.Fatalf("RunParsedSources failed: %v", err)
+	}
+	want := []int{1, 2, 3, 4}
+	if !reflect.DeepEqual(calls, want) {
+		t.Errorf("OnProgress sequence = %v, want %v", calls, want)
 	}
 }

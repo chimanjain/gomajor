@@ -288,8 +288,85 @@ local:
 		if cfg.ModFilePath != "custom/go.mod" {
 			t.Errorf("expected ModFilePath to be custom/go.mod, got %q", cfg.ModFilePath)
 		}
-		if !isSingleMode(cfg) {
-			t.Errorf("expected isSingleMode to be true when -f is passed without explicit -c")
+		if !cfg.IsSingleMode() {
+			t.Errorf("expected IsSingleMode to be true when -f is passed without explicit -c")
+		}
+	})
+
+	t.Run("GithubFlagIgnoresAutoConfig", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+
+		if err := os.WriteFile("gomajor.yaml", []byte("local:\n  - other/go.mod\ngithub:\n  - org/from-yaml\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg := parseTestCmd(t, []string{"-g", "owner/repo"})
+		if cfg.ConfigPath != "" {
+			t.Errorf("expected ConfigPath to be empty when -g is passed, got %q", cfg.ConfigPath)
+		}
+		if len(cfg.LocalMods) != 0 {
+			t.Errorf("expected LocalMods to be empty when -g overrides auto-config, got %v", cfg.LocalMods)
+		}
+		if !slices.Equal(cfg.GitHubRepos, []string{"owner/repo"}) {
+			t.Errorf("GitHubRepos = %v, want [owner/repo]", cfg.GitHubRepos)
+		}
+	})
+
+	t.Run("FileFlagCombinedWithConfigOrGithub_Error", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-f", "go.mod", "-c", "gomajor.yaml"},
+			{"-f", "go.mod", "-g", "owner/repo"},
+		} {
+			cmd := NewRootCmd()
+			if err := cmd.ParseFlags(args); err != nil {
+				t.Fatalf("ParseFlags(%v): %v", args, err)
+			}
+			if _, err := parseConfig(cmd); err == nil {
+				t.Errorf("expected error for mutually incompatible flags %v, got nil", args)
+			}
+		}
+	})
+
+	t.Run("UnknownYAMLField_Error", func(t *testing.T) {
+		dir := t.TempDir()
+		badConfig := filepath.Join(dir, "unknown.yaml")
+		if err := os.WriteFile(badConfig, []byte("unknown_key: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := NewRootCmd()
+		if err := cmd.ParseFlags([]string{"-c", badConfig}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if _, err := parseConfig(cmd); err == nil {
+			t.Error("expected error for unknown YAML field, got nil")
+		}
+	})
+
+	t.Run("EmptyYAMLFile_OK", func(t *testing.T) {
+		dir := t.TempDir()
+		emptyConfig := filepath.Join(dir, "empty.yaml")
+		if err := os.WriteFile(emptyConfig, []byte("# comment only\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := NewRootCmd()
+		if err := cmd.ParseFlags([]string{"-c", emptyConfig}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if _, err := parseConfig(cmd); err != nil {
+			t.Errorf("unexpected error for empty YAML file: %v", err)
+		}
+	})
+
+	t.Run("InvalidMaxProbe_Error", func(t *testing.T) {
+		for _, args := range [][]string{{"-m", "0"}, {"-m", "-2"}} {
+			cmd := NewRootCmd()
+			if err := cmd.ParseFlags(args); err != nil {
+				t.Fatalf("ParseFlags(%v): %v", args, err)
+			}
+			if _, err := parseConfig(cmd); err == nil {
+				t.Errorf("expected error for invalid max-probe %v, got nil", args)
+			}
 		}
 	})
 
@@ -387,44 +464,6 @@ func TestValidateConfigOutputPath(t *testing.T) {
 			err := validateConfigOutputPath(tt.path)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("validateConfigOutputPath(%q) error = %v, wantErr = %v", tt.path, err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestIsSingleMode(t *testing.T) {
-	tests := []struct {
-		name string
-		cfg  *config.Config
-		want bool
-	}{
-		{
-			name: "SingleLocal",
-			cfg:  &config.Config{},
-			want: true,
-		},
-		{
-			name: "HasConfigPath",
-			cfg:  &config.Config{ConfigPath: "gomajor.yaml"},
-			want: false,
-		},
-		{
-			name: "HasCliGithub",
-			cfg:  &config.Config{GitHubRepos: []string{"owner/repo"}},
-			want: false,
-		},
-		{
-			name: "HasLocalMods",
-			cfg:  &config.Config{LocalMods: []string{"sub/go.mod"}},
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := isSingleMode(tt.cfg)
-			if got != tt.want {
-				t.Errorf("isSingleMode() = %t, want %t", got, tt.want)
 			}
 		})
 	}

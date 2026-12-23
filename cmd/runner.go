@@ -32,6 +32,34 @@ type Runtime struct {
 	Err              io.Writer
 	Logger           *slog.Logger
 	OnProgress       func(completed, total int)
+	progressOut      *progressWriter
+}
+
+type progressWriter struct {
+	mu     sync.Mutex
+	w      io.Writer
+	active bool
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active {
+		_, _ = io.WriteString(p.w, "\r\033[K")
+		p.active = false
+	}
+	return p.w.Write(b)
+}
+
+func (p *progressWriter) update(line string, done bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, _ = io.WriteString(p.w, line)
+	p.active = !done
+}
+
+func isTerminalFile(f *os.File) bool {
+	return f != nil && isatty.IsTerminal(f.Fd())
 }
 
 func runChecker(ctx context.Context, rt *Runtime, singleMode bool) error {
@@ -59,16 +87,19 @@ func runChecker(ctx context.Context, rt *Runtime, singleMode bool) error {
 	// GitHub repo normalisation and deduplication is handled inside
 	// engine.RunMultiSources via normalizeSources. Pass raw values through.
 
-	if rt.Err == os.Stderr && isatty.IsTerminal(os.Stderr.Fd()) && !rt.Config.JSONOutput && rt.OnProgress == nil {
-		var mu sync.Mutex
+	if rt.Err == os.Stderr && isTerminalFile(os.Stderr) && !rt.Config.JSONOutput && rt.OnProgress == nil {
+		pw := rt.progressOut
+		if pw == nil {
+			pw = &progressWriter{w: rt.Err}
+		}
 		prefix := color.HiBlackString("Checking dependencies...")
 		rt.OnProgress = func(completed, total int) {
-			mu.Lock()
-			defer mu.Unlock()
-			fmt.Fprintf(rt.Err, "\r%s [%d/%d]", prefix, completed, total)
-			if completed == total {
-				fmt.Fprintln(rt.Err)
+			done := completed == total
+			line := fmt.Sprintf("\r%s [%d/%d]", prefix, completed, total)
+			if done {
+				line += "\n"
 			}
+			pw.update(line, done)
 		}
 	}
 

@@ -27,6 +27,23 @@ func isSecureProxyURL(raw string) bool {
 	return false
 }
 
+// isFileProxyURL reports whether raw is a valid local file:// Go module proxy URL.
+func isFileProxyURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return false
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return false
+	}
+	return u.Path != ""
+}
+
+// isAllowedProxyURL reports whether raw is an accepted GOPROXY URL (secure HTTP(S) or local file://).
+func isAllowedProxyURL(raw string) bool {
+	return isSecureProxyURL(raw) || isFileProxyURL(raw)
+}
+
 // SafeCheckRedirect enforces redirect limits, restricts schemes to http/https,
 // prevents HTTPS->HTTP downgrades, and strips Authorization headers across hosts.
 func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
@@ -55,7 +72,7 @@ func DefaultTransport() http.RoundTripper {
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := t.Clone()
 		cloned.MaxIdleConns = config.HTTPMaxIdleConns
-		cloned.MaxIdleConnsPerHost = config.CheckerConcurrencyLimit
+		cloned.MaxIdleConnsPerHost = config.HTTPMaxIdleConnsPerHost
 		cloned.ResponseHeaderTimeout = config.HTTPResponseHeaderTimeout
 		cloned.TLSHandshakeTimeout = config.HTTPTLSHandshakeTimeout
 		cloned.IdleConnTimeout = config.HTTPIdleConnTimeout
@@ -67,10 +84,6 @@ func DefaultTransport() http.RoundTripper {
 		return cloned
 	}
 	return http.DefaultTransport
-}
-
-func defaultTransport() http.RoundTripper {
-	return DefaultTransport()
 }
 
 // NewHTTPClient returns a hardened http.Client configured with

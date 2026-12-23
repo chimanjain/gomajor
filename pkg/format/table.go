@@ -1,6 +1,7 @@
 package format
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"strings"
@@ -17,25 +18,10 @@ func SanitizeTerminalString(s string) string {
 	return sanitize.TerminalString(s)
 }
 
-// visualLen returns the display width of a string in terminal columns.
-func visualLen(s string) int {
-	return sanitize.VisualLen(s)
-}
-
-// sanitizeAndVisualLen strips escape sequences and computes display width.
-func sanitizeAndVisualLen(s string) (string, int) {
-	return sanitize.AndVisualLen(s)
-}
-
-const spacePadding = "                                                                                                    " // 100 spaces
-
 func padWithLen(s string, vlen, w int) string {
 	diff := w - vlen
 	if diff <= 0 {
 		return s
-	}
-	if diff <= len(spacePadding) {
-		return s + spacePadding[:diff]
 	}
 	return s + strings.Repeat(" ", diff)
 }
@@ -51,13 +37,13 @@ var (
 )
 
 func buildFormattedRow(mod, current, minorVer string, hasMinor bool, majorVer, majorPath string, hasMajor bool) formattedRow {
-	mod, modVLen := sanitizeAndVisualLen(mod)
-	current, curVLen := sanitizeAndVisualLen(current)
+	mod, modVLen := sanitize.AndVisualLen(mod)
+	current, curVLen := sanitize.AndVisualLen(current)
 
 	minor := "-"
 	minorVLen := 1
 	if hasMinor {
-		sanitized, vLen := sanitizeAndVisualLen(minorVer)
+		sanitized, vLen := sanitize.AndVisualLen(minorVer)
 		minor = color.GreenString(sanitized)
 		minorVLen = vLen
 	}
@@ -65,10 +51,10 @@ func buildFormattedRow(mod, current, minorVer string, hasMinor bool, majorVer, m
 	major, newPath := "-", "-"
 	majorVLen := 1
 	if hasMajor {
-		sanitizedMaj, vLen := sanitizeAndVisualLen(majorVer)
+		sanitizedMaj, vLen := sanitize.AndVisualLen(majorVer)
 		major = color.YellowString(sanitizedMaj)
 		majorVLen = vLen
-		sanitizedPath, _ := sanitizeAndVisualLen(majorPath)
+		sanitizedPath, _ := sanitize.AndVisualLen(majorPath)
 		newPath = color.HiBlackString(sanitizedPath)
 	}
 
@@ -143,9 +129,15 @@ func printDependencies(w io.Writer, indent string, deps []model.DependencyInfo, 
 
 // PrintTextResults renders formatted dependency results to w.
 func PrintTextResults(w io.Writer, results []model.SourceResult, singleMode bool, disableMinor bool) {
+	if w == nil {
+		return
+	}
+	bw := bufio.NewWriter(w)
+	defer func() { _ = bw.Flush() }()
+
 	for i, res := range results {
 		if i > 0 {
-			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(bw)
 		}
 
 		indent := "  "
@@ -154,20 +146,20 @@ func PrintTextResults(w io.Writer, results []model.SourceResult, singleMode bool
 		} else {
 			source := SanitizeTerminalString(res.Source)
 			sourceType := SanitizeTerminalString(string(res.SourceType))
-			_, _ = fmt.Fprintf(w, "%s (%s)\n", color.HiCyanString(source), color.HiBlackString(sourceType))
+			_, _ = fmt.Fprintf(bw, "%s (%s)\n", color.HiCyanString(source), color.HiBlackString(sourceType))
 		}
 
 		if len(res.Dependencies) == 0 {
 			if singleMode {
-				_, _ = fmt.Fprintln(w, "No matching dependencies found in", SanitizeTerminalString(res.Source))
+				_, _ = fmt.Fprintln(bw, "No matching dependencies found in", SanitizeTerminalString(res.Source))
 			} else {
-				_, _ = fmt.Fprintln(w, "  No matching dependencies found.")
+				_, _ = fmt.Fprintln(bw, "  No matching dependencies found.")
 			}
 			continue
 		}
 
-		if printDependencies(w, indent, res.Dependencies, disableMinor) && singleMode {
-			_, _ = fmt.Fprintln(w)
+		if printDependencies(bw, indent, res.Dependencies, disableMinor) && singleMode {
+			_, _ = fmt.Fprintln(bw)
 		}
 	}
 }

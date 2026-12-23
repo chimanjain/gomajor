@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chimanjain/gomajor/internal/goenv"
 	"github.com/chimanjain/gomajor/internal/retry"
@@ -26,8 +28,6 @@ const (
 	offProxy     = "off"
 )
 
-var errNotFound = errors.New("module version not found")
-
 // Client handles HTTP requests to the Go module proxy.
 type Client struct {
 	HTTPClient   *http.Client
@@ -38,10 +38,20 @@ type Client struct {
 	Logger       *slog.Logger
 	BaseContext  context.Context
 
+	proxyTargets   []proxyTarget
+	proxyOff       bool
 	latestCache    sync.Map // maps modPath to latest version found
 	sfGroup        singleflight.Group
 	sem            chan struct{}
 	privateMatcher privateModuleMatcher
+}
+
+type proxyTarget struct {
+	rawURL          string
+	isFile          bool
+	dir             string
+	root            *os.Root
+	fallbackOnError bool
 }
 
 // Option configures a Client.
@@ -50,18 +60,72 @@ type Option func(*Client)
 // NewClient creates a Client with default settings, then applies opts.
 func NewClient(opts ...Option) *Client {
 	c := &Client{
-		HTTPClient: NewHTTPClient(),
-		ProxyBase:  defaultProxy,
-		ProxyURLs:  []string{defaultProxy},
-		sem:        make(chan struct{}, config.CheckerConcurrencyLimit),
+		HTTPClient:   NewHTTPClient(),
+		ProxyBase:    defaultProxy,
+		ProxyURLs:    []string{defaultProxy},
+		proxyTargets: []proxyTarget{{rawURL: defaultProxy}},
+		sem:          make(chan struct{}, config.CheckerConcurrencyLimit),
 	}
-	globs := cmp.Or(goenv.Get("GONOPROXY"), goenv.Get("GOPRIVATE"))
-	c.privateMatcher.cache.Store(&globs)
+	c.privateMatcher.init()
 
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c
+}
+
+type parsedProxyToken struct {
+	url             string
+	fallbackOnError bool
+}
+
+func parseGoProxy(rawProxy string) (tokens []parsedProxyToken, proxyOff bool, fallbackVal string) {
+	if rawProxy == "" {
+		rawProxy = defaultProxy
+	}
+	var seen []string
+	rest := rawProxy
+	for rest != "" {
+		sepIdx := strings.IndexAny(rest, ",|")
+		var token string
+		var sep byte
+		if sepIdx == -1 {
+			token = rest
+			rest = ""
+		} else {
+			token = rest[:sepIdx]
+			sep = rest[sepIdx]
+			rest = rest[sepIdx+1:]
+		}
+		token = strings.TrimRight(strings.TrimSpace(token), "/")
+		if token == "" {
+			continue
+		}
+		if token == offProxy {
+			if len(tokens) == 0 {
+				proxyOff = true
+			}
+			break
+		}
+		if token == directProxy {
+			if fallbackVal == "" {
+				fallbackVal = token
+			}
+			continue
+		}
+		if isAllowedProxyURL(token) {
+			if !slices.Contains(seen, token) {
+				seen = append(seen, token)
+				tokens = append(tokens, parsedProxyToken{
+					url:             token,
+					fallbackOnError: sep == '|',
+				})
+			}
+		} else if fallbackVal == "" {
+			fallbackVal = token
+		}
+	}
+	return tokens, proxyOff, fallbackVal
 }
 
 // DefaultClient returns a client configured from environment variables
@@ -69,45 +133,62 @@ func NewClient(opts ...Option) *Client {
 // Any provided opts are applied after the environment-based configuration.
 func DefaultClient(opts ...Option) *Client {
 	c := NewClient()
+	parsedTokens, proxyOff, fallbackVal := parseGoProxy(strings.TrimSpace(goenv.Get("GOPROXY")))
 
-	proxy := strings.ReplaceAll(cmp.Or(goenv.Get("GOPROXY"), defaultProxy), "|", ",")
-	var proxyURLs []string
-	var fallbackVal string
-	for p := range strings.SplitSeq(proxy, ",") {
-		p = strings.TrimRight(strings.TrimSpace(p), "/")
-		if p == directProxy || p == offProxy {
-			fallbackVal = p
-		} else if p != "" && !slices.Contains(proxyURLs, p) {
-			if isSecureProxyURL(p) {
-				proxyURLs = append(proxyURLs, p)
-			} else if fallbackVal == "" {
-				fallbackVal = p
+	hasFallback := false
+	if proxyOff {
+		c.proxyOff = true
+		c.ProxyBase = ""
+		c.ProxyURLs = nil
+		closeProxyTargets(c.proxyTargets)
+		c.proxyTargets = nil
+	} else {
+		proxyURLs := []string{defaultProxy}
+		if len(parsedTokens) == 0 {
+			hasFallback = true
+		} else {
+			proxyURLs = make([]string, len(parsedTokens))
+			for i, pt := range parsedTokens {
+				proxyURLs[i] = pt.url
+			}
+		}
+		WithProxyURLs(proxyURLs)(c)
+		if !hasFallback {
+			for i := range c.proxyTargets {
+				c.proxyTargets[i].fallbackOnError = parsedTokens[i].fallbackOnError
 			}
 		}
 	}
-	hasFallback := len(proxyURLs) == 0
-	if hasFallback {
-		proxyURLs = []string{defaultProxy}
-	}
-
-	WithProxyURLs(proxyURLs)(c)
 
 	for _, opt := range opts {
 		opt(c)
 	}
 
-	if hasFallback && fallbackVal != "" && c.Logger != nil {
-		c.Logger.Warn("GOPROXY value not supported for major version discovery, falling back",
-			"value", fallbackVal, "fallback", defaultProxy)
+	if c.Logger != nil {
+		if c.proxyOff {
+			c.Logger.Debug("GOPROXY=off: module proxy lookups disabled")
+		} else if hasFallback && fallbackVal != "" {
+			c.Logger.Warn("GOPROXY value not supported for major version discovery, falling back",
+				"value", fallbackVal, "fallback", defaultProxy)
+		}
 	}
 
 	return c
 }
 
+type fetchStatus uint8
+
+const (
+	fetchOK fetchStatus = iota
+	fetchNotFound
+	fetchError
+	fetchAbort
+)
+
 // latestVersion returns the latest released version for a module path from the
 // Go proxy. Returns ("", false) if nothing is found or an error occurs.
 func (c *Client) latestVersion(ctx context.Context, modPath string) (string, bool) {
-	if c.privateMatcher.isPrivate(modPath) {
+	if c.proxyOff || c.privateMatcher.isPrivate(modPath) {
 		return "", false
 	}
 
@@ -120,11 +201,15 @@ func (c *Client) latestVersion(ctx context.Context, modPath string) (string, boo
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
-		fetchCtx, cancel := context.WithTimeout(baseCtx, config.HTTPTimeout)
+		targetCount := max(1, len(c.proxyTargets), len(c.ProxyURLs))
+		budget := (config.HTTPTimeout*time.Duration(config.HTTPMaxRetries) + time.Second) * time.Duration(targetCount)
+		fetchCtx, cancel := context.WithTimeout(baseCtx, budget)
 		defer cancel()
-		version, ok := c.fetchLatestVersion(fetchCtx, modPath)
+		version, ok, cacheNegative := c.fetchLatestVersionWithStatus(fetchCtx, modPath)
 		if !ok {
-			c.latestCache.Store(modPath, "")
+			if cacheNegative {
+				c.latestCache.Store(modPath, "")
+			}
 			return "", fmt.Errorf("failed to fetch")
 		}
 		c.latestCache.Store(modPath, version)
@@ -144,99 +229,151 @@ func (c *Client) latestVersion(ctx context.Context, modPath string) (string, boo
 
 // fetchLatestVersion performs the actual HTTP request to the Go proxy.
 func (c *Client) fetchLatestVersion(ctx context.Context, modPath string) (string, bool) {
+	ver, ok, _ := c.fetchLatestVersionWithStatus(ctx, modPath)
+	return ver, ok
+}
+
+func (c *Client) resolveProxyTargets() ([]proxyTarget, bool) {
+	if len(c.proxyTargets) > 0 {
+		return c.proxyTargets, false
+	}
+	proxyList := c.ProxyURLs
+	if len(proxyList) == 0 {
+		proxyList = []string{cmp.Or(c.ProxyBase, defaultProxy)}
+	}
+	return buildProxyTargets(proxyList), true
+}
+
+func (c *Client) fetchLatestVersionWithStatus(ctx context.Context, modPath string) (string, bool, bool) {
+	if c.proxyOff {
+		return "", false, true
+	}
 	if c.sem != nil {
 		select {
 		case c.sem <- struct{}{}:
 			defer func() { <-c.sem }()
 		case <-ctx.Done():
-			return "", false
+			return "", false, false
 		}
 	}
 
 	escaped, err := module.EscapePath(modPath)
 	if err != nil {
-		return "", false
-	}
-
-	proxyList := c.ProxyURLs
-	if len(proxyList) == 0 {
-		proxyList = []string{cmp.Or(c.ProxyBase, defaultProxy)}
-	}
-
-	for _, proxyURL := range proxyList {
-		ver, found, abort := c.fetchFromProxy(ctx, proxyURL, escaped)
-		if found {
-			return ver, true
-		}
-		if abort {
-			return "", false
-		}
-	}
-
-	return "", false
-}
-
-func (c *Client) fetchFromProxy(ctx context.Context, proxyURL, escaped string) (version string, found bool, abort bool) {
-	url := fmt.Sprintf("%s/%s/@latest", proxyURL, escaped)
-
-	baseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
 		return "", false, true
 	}
 
-	operation := func() (string, error) {
-		req := baseReq.Clone(ctx)
-
-		resp, err := c.HTTPClient.Do(req)
-		if err != nil {
-			return "", err
-		}
-		defer func() {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-		}()
-
-		if resp.StatusCode == http.StatusOK {
-			data, err := io.ReadAll(io.LimitReader(resp.Body, config.ProxyResponseMaxBytes))
-			if err != nil {
-				return "", retry.Permanent(fmt.Errorf("reading response: %w", err))
-			}
-			var info struct {
-				Version string `json:"Version"`
-			}
-			if err := json.Unmarshal(data, &info); err != nil || info.Version == "" {
-				return "", retry.Permanent(fmt.Errorf("invalid json: %w", err))
-			}
-			return info.Version, nil
-		}
-
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			return "", retry.Permanent(errNotFound)
-		}
-
-		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		if !retryable {
-			return "", retry.Permanent(fmt.Errorf("status %d", resp.StatusCode))
-		}
-		return "", fmt.Errorf("status %d", resp.StatusCode)
+	targets, transientTargets := c.resolveProxyTargets()
+	if transientTargets {
+		defer closeProxyTargets(targets)
 	}
 
-	infoVersion, err := retry.Do(ctx, uint(config.HTTPMaxRetries), config.HTTPRetryInitialDelay, operation)
+	allNotFound := true
+	for i := range targets {
+		var ver string
+		var status fetchStatus
+		if targets[i].isFile {
+			ver, status = c.fetchFromFileProxy(ctx, targets[i], escaped)
+		} else {
+			ver, status = c.fetchFromProxy(ctx, targets[i].rawURL, escaped)
+		}
+		switch status {
+		case fetchOK:
+			return ver, true, false
+		case fetchAbort:
+			return "", false, false
+		case fetchError:
+			allNotFound = false
+			if !targets[i].fallbackOnError {
+				if c.Logger != nil {
+					c.Logger.Debug("proxy error without pipe fallback, stopping proxy chain", "module", modPath, "proxy", targets[i].rawURL)
+				}
+				return "", false, false
+			}
+		case fetchNotFound:
+		}
+	}
+
+	return "", false, allNotFound
+}
+
+func buildProxyTargets(urls []string) []proxyTarget {
+	targets := make([]proxyTarget, 0, len(urls))
+	for _, raw := range urls {
+		t := proxyTarget{rawURL: raw}
+		if isFileProxyURL(raw) {
+			t.isFile = true
+			if u, err := url.Parse(raw); err == nil {
+				t.dir = fileProxyDir(u)
+				if root, openErr := os.OpenRoot(t.dir); openErr == nil {
+					t.root = root
+				}
+			}
+		}
+		targets = append(targets, t)
+	}
+	return targets
+}
+
+func closeProxyTargets(targets []proxyTarget) {
+	for i := range targets {
+		if targets[i].root != nil {
+			_ = targets[i].root.Close()
+			targets[i].root = nil
+		}
+	}
+}
+
+func parseLatestInfoJSON(data []byte) (string, error) {
+	var info struct {
+		Version string `json:"Version"`
+	}
+	if err := json.Unmarshal(data, &info); err != nil {
+		return "", fmt.Errorf("invalid json: %w", err)
+	}
+	if info.Version == "" {
+		return "", errors.New("invalid json: missing Version field")
+	}
+	return info.Version, nil
+}
+
+func (c *Client) fetchFromProxy(ctx context.Context, proxyURL, escaped string) (string, fetchStatus) {
+	rawURL := fmt.Sprintf("%s/%s/@latest", proxyURL, escaped)
+
+	body, _, err := retry.FetchBytes(ctx, rawURL, retry.FetchOptions{
+		Client:       c.HTTPClient,
+		MaxBytes:     config.ProxyResponseMaxBytes,
+		MaxRetries:   uint(config.HTTPMaxRetries),
+		InitialDelay: config.HTTPRetryInitialDelay,
+	})
 	if err == nil {
-		return infoVersion, true, false
+		ver, parseErr := parseLatestInfoJSON(body)
+		if parseErr != nil {
+			if c.Logger != nil {
+				c.Logger.Debug("invalid proxy JSON response", "proxy", proxyURL, "module", escaped, "error", parseErr)
+			}
+			return "", fetchError
+		}
+		return ver, fetchOK
 	}
-	if errors.Is(err, errNotFound) {
-		return "", false, false
+
+	var statusErr *retry.HTTPStatusError
+	if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusGone) {
+		return "", fetchNotFound
 	}
 	if ctx.Err() != nil {
-		return "", false, true
+		return "", fetchAbort
+	}
+	if c.Logger != nil {
+		c.Logger.Debug("proxy lookup failed", "proxy", proxyURL, "module", escaped, "error", err)
 	}
 
-	return "", false, false
+	return "", fetchError
 }
 
-// Close closes the idle HTTP connections of the client.
+// Close closes idle HTTP connections and any open file:// proxy roots held by the client.
 func (c *Client) Close() {
+	closeProxyTargets(c.proxyTargets)
+	c.proxyTargets = nil
 	if c.HTTPClient != nil && c.HTTPClient.Transport != nil {
 		if tr, ok := c.HTTPClient.Transport.(interface{ CloseIdleConnections() }); ok {
 			tr.CloseIdleConnections()
@@ -253,10 +390,12 @@ func WithHTTPClient(hc *http.Client) Option {
 // Insecure non-loopback HTTP URLs are discarded to prevent MITM and SSRF.
 func WithProxyURLs(urls []string) Option {
 	return func(c *Client) {
+		closeProxyTargets(c.proxyTargets)
+		c.proxyOff = false
 		var secureURLs []string
 		for _, u := range urls {
 			u = strings.TrimRight(strings.TrimSpace(u), "/")
-			if u != "" && isSecureProxyURL(u) {
+			if u != "" && isAllowedProxyURL(u) {
 				secureURLs = append(secureURLs, u)
 			}
 		}
@@ -264,6 +403,7 @@ func WithProxyURLs(urls []string) Option {
 			secureURLs = []string{defaultProxy}
 		}
 		c.ProxyURLs = secureURLs
+		c.proxyTargets = buildProxyTargets(secureURLs)
 		if len(secureURLs) > 0 {
 			c.ProxyBase = secureURLs[0]
 		}

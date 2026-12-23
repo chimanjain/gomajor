@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -93,10 +94,14 @@ func ParseLocalMod(path string) (ParsedSource, error) {
 	}
 	defer f.Close()
 
-	content, err := io.ReadAll(io.LimitReader(f, config.LocalModMaxBytes+1))
-	if err != nil {
+	var buf bytes.Buffer
+	if fi.Size() > 0 {
+		buf.Grow(int(min(fi.Size(), config.LocalModMaxBytes)) + 1)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(f, config.LocalModMaxBytes+1)); err != nil {
 		return ParsedSource{}, fmt.Errorf("reading file: %w", err)
 	}
+	content := buf.Bytes()
 	if int64(len(content)) > config.LocalModMaxBytes {
 		return ParsedSource{}, fmt.Errorf("reading file: file exceeds maximum allowed size (%d bytes): %s", config.LocalModMaxBytes, path)
 	}

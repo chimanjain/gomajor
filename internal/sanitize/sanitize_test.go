@@ -51,6 +51,16 @@ func TestURL(t *testing.T) {
 			expected: "HTTP 401: Unauthorized for Bearer [REDACTED_TOKEN]",
 		},
 		{
+			name:     "MixedCaseTokenHeader",
+			input:    "auth failed with ToKeN mySecretToken1234",
+			expected: "auth failed with ToKeN [REDACTED_TOKEN]",
+		},
+		{
+			name:     "PlainMessageNoTokens",
+			input:    "failed to connect to proxy: connection reset by peer",
+			expected: "failed to connect to proxy: connection reset by peer",
+		},
+		{
 			name:     "FineGrainedPAT",
 			input:    "error using github_pat_11AAAAAAA0123456789012345678901234567890123456789012345678901234567890123456789012",
 			expected: "error using [REDACTED_TOKEN]",
@@ -160,5 +170,14 @@ func BenchmarkURL_Clean(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = URL(u)
+	}
+}
+
+func BenchmarkURL_PlainError(b *testing.B) {
+	msg := "failed to connect to proxy: connection reset by peer"
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = URL(msg)
 	}
 }

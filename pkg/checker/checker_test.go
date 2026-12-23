@@ -14,22 +14,25 @@ import (
 
 func newTestProxy(t *testing.T) (*httptest.Server, *Client) {
 	t.Helper()
+	versions := map[string]string{
+		"/github.com/foo/bar/@latest":                "v1.5.0",
+		"/github.com/foo/bar/v2/@latest":             "v2.0.0",
+		"/github.com/foo/bar/v3/@latest":             "v3.1.0",
+		"/github.com/gap/mod/@latest":                "v1.0.0",
+		"/github.com/gap/mod/v3/@latest":             "v3.0.0",
+		"/github.com/!masterminds/semver/@latest":    "v1.5.0",
+		"/github.com/!masterminds/semver/v3/@latest": "v3.3.0",
+		"/github.com/v0/to-v1/@latest":               "v1.5.0",
+		"/github.com/v0/minor/@latest":               "v0.10.0",
+		"/github.com/v0/to-v2/@latest":               "v1.5.0",
+		"/github.com/v0/to-v2/v2/@latest":            "v2.1.0",
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if ver, ok := versions[req.URL.Path]; ok {
+			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": ver})
+			return
+		}
 		switch req.URL.Path {
-		case "/github.com/foo/bar/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v1.5.0"})
-		case "/github.com/foo/bar/v2/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v2.0.0"})
-		case "/github.com/foo/bar/v3/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v3.1.0"})
-		case "/github.com/gap/mod/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v1.0.0"})
-		case "/github.com/gap/mod/v3/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v3.0.0"})
-		case "/github.com/!masterminds/semver/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v1.5.0"})
-		case "/github.com/!masterminds/semver/v3/@latest":
-			_ = json.NewEncoder(rw).Encode(map[string]string{"Version": "v3.3.0"})
 		case "/github.com/gone/mod/@latest":
 			rw.WriteHeader(http.StatusGone)
 		case "/badjson/@latest":
@@ -122,6 +125,51 @@ func TestCheck(t *testing.T) {
 				wantMajor:    1,
 				wantPath:     "github.com/foo/bar",
 			},
+			{
+				name:         "V0ToV1MajorUpgrade",
+				modPath:      "github.com/v0/to-v1",
+				version:      "v0.9.0",
+				wantUpdate:   true,
+				wantMajor:    1,
+				wantPath:     "github.com/v0/to-v1",
+				wantMajorVer: "v1.5.0",
+			},
+			{
+				name:         "V0MinorUpdateOnly",
+				modPath:      "github.com/v0/minor",
+				version:      "v0.9.0",
+				wantMajor:    0,
+				wantPath:     "github.com/v0/minor",
+				wantMinor:    true,
+				wantMinorVer: "v0.10.0",
+			},
+			{
+				name:         "V0ToV2MajorUpgrade",
+				modPath:      "github.com/v0/to-v2",
+				version:      "v0.9.0",
+				wantUpdate:   true,
+				wantMajor:    2,
+				wantPath:     "github.com/v0/to-v2/v2",
+				wantMajorVer: "v2.1.0",
+			},
+			{
+				name:         "V0ToV1_DisableMajorDoesNotReportMinor",
+				modPath:      "github.com/v0/to-v1",
+				version:      "v0.9.0",
+				disableMajor: true,
+				wantMajor:    0,
+				wantPath:     "github.com/v0/to-v1",
+			},
+			{
+				name:         "V0ToV1_DisableMinorStillFindsV1",
+				modPath:      "github.com/v0/to-v1",
+				version:      "v0.9.0",
+				disableMinor: true,
+				wantUpdate:   true,
+				wantMajor:    1,
+				wantPath:     "github.com/v0/to-v1",
+				wantMajorVer: "v1.5.0",
+			},
 		}
 
 		for _, tt := range tests {
@@ -186,19 +234,19 @@ func TestFindLatestMajor_ConcurrentProbing(t *testing.T) {
 
 	client := &Client{HTTPClient: server.Client(), ProxyBase: server.URL}
 
-	t.Run("NoUpgradeProbesMaxProbeRequests", func(t *testing.T) {
+	t.Run("NoUpgradeStopsEarlyAfterConsecutiveMisses", func(t *testing.T) {
 		mu.Lock()
 		hits = nil
 		mu.Unlock()
 
-		client.FindLatestMajor(context.Background(), "github.com/foo/bar", 5, 5, "/")
+		client.FindLatestMajor(context.Background(), "github.com/foo/bar", 5, 20, "/")
 
 		mu.Lock()
 		count := len(hits)
 		mu.Unlock()
 
-		if count != 5 {
-			t.Errorf("Expected 5 requests, got %d", count)
+		if count != ProbeWaveSize {
+			t.Errorf("Expected %d requests on early stop, got %d", ProbeWaveSize, count)
 		}
 	})
 

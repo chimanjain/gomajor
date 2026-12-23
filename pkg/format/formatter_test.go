@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chimanjain/gomajor/internal/sanitize"
 	"github.com/chimanjain/gomajor/pkg/model"
 	"github.com/chimanjain/gomajor/pkg/source"
 	"github.com/fatih/color"
@@ -16,27 +17,6 @@ import (
 
 func TestFormatter(t *testing.T) {
 	t.Parallel()
-
-	t.Run("VisualLen", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			input string
-			want  int
-		}{
-			{"hello", 5},
-			{"", 0},
-			{color.GreenString("hello"), 5},
-			{color.RedString("world") + "!", 6},
-			{"👋 Go", 5}, // Hand wave emoji (East_Asian_Width=W) counts as 2 cols + space + G + o = 5
-		}
-
-		for _, tt := range tests {
-			got := visualLen(tt.input)
-			if got != tt.want {
-				t.Errorf("visualLen(%q) = %d, want %d", tt.input, got, tt.want)
-			}
-		}
-	})
 
 	t.Run("PadWithLen", func(t *testing.T) {
 		t.Parallel()
@@ -52,7 +32,7 @@ func TestFormatter(t *testing.T) {
 		}
 
 		for _, tt := range tests {
-			got := padWithLen(tt.input, visualLen(tt.input), tt.width)
+			got := padWithLen(tt.input, sanitize.VisualLen(tt.input), tt.width)
 			if got != tt.want {
 				t.Errorf("padWithLen(%q, %d) = %q, want %q", tt.input, tt.width, got, tt.want)
 			}
@@ -194,6 +174,21 @@ func TestWriteReport_Symlink(t *testing.T) {
 		t.Error("WriteReport should fail when target is a symlink")
 	} else if !strings.Contains(err.Error(), "refusing to write report to symlink") {
 		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestWriteReport_SymlinkParentDirBlocked(t *testing.T) {
+	outsideDir := t.TempDir()
+	workDir := t.TempDir()
+
+	symlinkDir := filepath.Join(workDir, "escape")
+	if err := os.Symlink(outsideDir, symlinkDir); err != nil {
+		t.Skipf("skipping symlink test; symlink creation not supported: %v", err)
+	}
+
+	t.Chdir(workDir)
+	if err := WriteReport(io.Discard, filepath.Join("escape", "report.json"), true, nil); err == nil {
+		t.Error("WriteReport should fail when relative parent directory is a symlink escaping workspace")
 	}
 }
 
@@ -390,21 +385,12 @@ func BenchmarkSanitizeTerminalString_CleanASCII(b *testing.B) {
 	}
 }
 
-func BenchmarkVisualLen_CleanASCII(b *testing.B) {
-	s := "github.com/gin-gonic/gin/v2"
-	b.ResetTimer()
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = visualLen(s)
-	}
-}
-
 func BenchmarkSanitizeAndVisualLen_CleanASCII(b *testing.B) {
 	s := "github.com/gin-gonic/gin/v2"
 	b.ResetTimer()
 	b.ReportAllocs()
 	for b.Loop() {
-		_, _ = sanitizeAndVisualLen(s)
+		_, _ = sanitize.AndVisualLen(s)
 	}
 }
 
@@ -434,9 +420,9 @@ func TestSanitizeAndVisualLen(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotStr, gotWidth := sanitizeAndVisualLen(tt.input)
+			gotStr, gotWidth := sanitize.AndVisualLen(tt.input)
 			if gotStr != tt.wantStr || gotWidth != tt.wantWidth {
-				t.Errorf("sanitizeAndVisualLen(%q) = (%q, %d), want (%q, %d)",
+				t.Errorf("sanitize.AndVisualLen(%q) = (%q, %d), want (%q, %d)",
 					tt.input, gotStr, gotWidth, tt.wantStr, tt.wantWidth)
 			}
 		})

@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -40,20 +42,28 @@ available for your dependencies.`,
 				return errors.New("cannot disable both minor and major checks; at least one must be enabled")
 			}
 
-			// Build the client with the correct minor/major settings.
-			client := checker.DefaultClient(
-				checker.WithDisableMinor(!cfg.Minor),
-				checker.WithDisableMajor(!cfg.Major),
-				checker.WithBaseContext(cmd.Context()),
-			)
-
 			logLevel := slog.LevelInfo
 			if cfg.Verbose {
 				logLevel = slog.LevelDebug
 			}
-			handler := slog.NewTextHandler(cmd.ErrOrStderr(), &slog.HandlerOptions{
+			errWriter := cmd.ErrOrStderr()
+			var pw *progressWriter
+			if errWriter == os.Stderr && isTerminalFile(os.Stderr) && !cfg.JSONOutput {
+				pw = &progressWriter{w: errWriter}
+				errWriter = pw
+			}
+			handler := slog.NewTextHandler(errWriter, &slog.HandlerOptions{
 				Level: logLevel,
 			})
+			logger := slog.New(handler)
+
+			// Build the client with the correct minor/major settings and logger.
+			client := checker.DefaultClient(
+				checker.WithDisableMinor(!cfg.Minor),
+				checker.WithDisableMajor(!cfg.Major),
+				checker.WithBaseContext(cmd.Context()),
+				checker.WithLogger(logger),
+			)
 
 			rt := &Runtime{
 				Config:           cfg,
@@ -61,7 +71,8 @@ available for your dependencies.`,
 				GitHubHTTPClient: client.HTTPClient,
 				Out:              cmd.OutOrStdout(),
 				Err:              cmd.ErrOrStderr(),
-				Logger:           slog.New(handler),
+				Logger:           logger,
+				progressOut:      pw,
 			}
 
 			return runChecker(cmd.Context(), rt, cfg.IsSingleMode())
@@ -100,8 +111,13 @@ func parseConfig(cmd *cobra.Command) (*config.Config, error) {
 	configPath, _ := cmd.Flags().GetString("config")
 	configExplicit := cmd.Flags().Changed("config")
 	fileExplicit := cmd.Flags().Changed("file")
+	githubExplicit := cmd.Flags().Changed("github")
 
-	if !configExplicit && configPath == "" && !fileExplicit {
+	if fileExplicit && (configExplicit || githubExplicit) {
+		return nil, errors.New("--file cannot be combined with --config or --github")
+	}
+
+	if !configExplicit && configPath == "" && !fileExplicit && !githubExplicit {
 		if _, err := os.Stat("gomajor.yaml"); err == nil {
 			configPath = "gomajor.yaml"
 		}
@@ -115,7 +131,9 @@ func parseConfig(cmd *cobra.Command) (*config.Config, error) {
 				return nil, fmt.Errorf("reading config file %s: %w", configPath, err)
 			}
 		} else {
-			if err := yaml.Unmarshal(data, &fileYamlCfg); err != nil {
+			dec := yaml.NewDecoder(bytes.NewReader(data))
+			dec.KnownFields(true)
+			if err := dec.Decode(&fileYamlCfg); err != nil && !errors.Is(err, io.EOF) {
 				return nil, fmt.Errorf("parsing config file %s: %w", configPath, err)
 			}
 		}
@@ -159,10 +177,11 @@ func parseConfig(cmd *cobra.Command) (*config.Config, error) {
 	cfg.Major = mergeBool("major", fileYamlCfg.Major)
 
 	cfg.MaxProbe = mergeInt("max-probe", fileYamlCfg.MaxProbe)
+	if cfg.MaxProbe < 1 {
+		return nil, fmt.Errorf("invalid max-probe %d: must be at least 1", cfg.MaxProbe)
+	}
 	if cfg.MaxProbe > config.MaxAllowedMaxProbe {
 		cfg.MaxProbe = config.MaxAllowedMaxProbe
-	} else if cfg.MaxProbe < 1 {
-		cfg.MaxProbe = config.DefaultMaxProbe
 	}
 
 	switch {
@@ -204,11 +223,6 @@ func validateConfigOutputPath(outPath string) error {
 		return fmt.Errorf("path traversal %q is not allowed in config file; output must reside within the workspace", outPath)
 	}
 	return nil
-}
-
-// isSingleMode reports whether the invocation targets a single local go.mod.
-func isSingleMode(cfg *config.Config) bool {
-	return cfg.IsSingleMode()
 }
 
 // resolveModFile returns the path to use for go.mod, auto-discovering it when
