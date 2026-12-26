@@ -74,12 +74,7 @@ func (c *Client) FindLatestMajor(ctx context.Context, basePath string, currentMa
 			}
 		}
 
-		if uncachedCount == 1 {
-			idx := waveUncached[0]
-			ver, ok := c.latestVersion(ctx, waveResults[idx].path)
-			waveResults[idx].ver = ver
-			waveResults[idx].ok = ok
-		} else if uncachedCount > 1 {
+		if uncachedCount > 0 {
 			g, gCtx := errgroup.WithContext(ctx)
 			for k := range uncachedCount {
 				idx := waveUncached[k]

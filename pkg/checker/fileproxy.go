@@ -5,12 +5,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 
+	"github.com/chimanjain/gomajor/internal/safefs"
 	"github.com/chimanjain/gomajor/pkg/config"
 	"golang.org/x/mod/semver"
 )
@@ -54,34 +54,17 @@ func (c *Client) fetchFromFileProxy(ctx context.Context, target proxyTarget, esc
 	return "", fetchNotFound
 }
 
-func openLimitedRootFile(root *os.Root, relPath string, maxBytes int64) (*os.File, error) {
+func readRootFile(root *os.Root, relPath string, maxBytes int64) ([]byte, error) {
 	f, err := root.Open(relPath)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, os.ErrInvalid
-	}
-	if fi.Size() > maxBytes {
-		_ = f.Close()
-		return nil, fmt.Errorf("file exceeds maximum allowed size (%d bytes)", maxBytes)
-	}
-	return f, nil
+	defer func() { _ = f.Close() }()
+	return safefs.ReadLimited(f, relPath, maxBytes)
 }
 
 func readLatestFromRoot(root *os.Root, relPath string, maxBytes int64) (string, error) {
-	f, err := openLimitedRootFile(root, relPath, maxBytes)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	data, err := readRootFile(root, relPath, maxBytes)
 	if err != nil {
 		return "", err
 	}
@@ -89,15 +72,14 @@ func readLatestFromRoot(root *os.Root, relPath string, maxBytes int64) (string, 
 }
 
 func readVersionListFromRoot(root *os.Root, relPath string, maxBytes int64) (string, error) {
-	f, err := openLimitedRootFile(root, relPath, maxBytes)
+	data, err := readRootFile(root, relPath, maxBytes)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = f.Close() }()
-	return latestVersionFromListReader(io.LimitReader(f, maxBytes)), nil
+	return latestVersionFromListReader(bytes.NewReader(data))
 }
 
-func latestVersionFromListReader(r io.Reader) string {
+func latestVersionFromListReader(r io.Reader) (string, error) {
 	var bestStable, bestPre string
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
@@ -117,8 +99,11 @@ func latestVersionFromListReader(r io.Reader) string {
 			bestPre = v
 		}
 	}
-	if bestStable != "" {
-		return bestStable
+	if err := scanner.Err(); err != nil {
+		return "", err
 	}
-	return bestPre
+	if bestStable != "" {
+		return bestStable, nil
+	}
+	return bestPre, nil
 }

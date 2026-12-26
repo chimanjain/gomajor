@@ -370,6 +370,33 @@ local:
 		}
 	})
 
+	t.Run("NonRegularConfigFile_Error", func(t *testing.T) {
+		dir := t.TempDir()
+		cmd := NewRootCmd()
+		if err := cmd.ParseFlags([]string{"-c", dir}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if _, err := parseConfig(cmd); err == nil {
+			t.Error("expected error when config path is a directory, got nil")
+		}
+	})
+
+	t.Run("OversizedConfigFile_Error", func(t *testing.T) {
+		dir := t.TempDir()
+		bigConfig := filepath.Join(dir, "big.yaml")
+		data := bytes.Repeat([]byte("#"), config.ConfigMaxBytes+1)
+		if err := os.WriteFile(bigConfig, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := NewRootCmd()
+		if err := cmd.ParseFlags([]string{"-c", bigConfig}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if _, err := parseConfig(cmd); err == nil {
+			t.Error("expected error for oversized config file, got nil")
+		}
+	})
+
 	t.Run("ExplicitNonExistentConfig_Error", func(t *testing.T) {
 		cmd := NewRootCmd()
 		args := []string{"-c", "does-not-exist.yaml"}
@@ -403,32 +430,56 @@ local:
 	})
 
 	t.Run("OutputFlag_DefaultNames", func(t *testing.T) {
-		// Output flag passed without value (empty string) with json = true
-		cmdJSON := NewRootCmd()
-		if err := cmdJSON.ParseFlags([]string{"-o", "", "--json"}); err != nil {
-			t.Fatal(err)
+		tests := []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"ShortWithEmpty", []string{"-o", ""}, "gomajor-report.yaml"},
+			{"ShortWithEmptyAndJSON", []string{"-o", "", "--json"}, "gomajor-report.json"},
+			{"ShortBare", []string{"-o"}, "gomajor-report.yaml"},
+			{"ShortBareBeforeJSON", []string{"-o", "--json"}, "gomajor-report.json"},
+			{"LongBare", []string{"--output"}, "gomajor-report.yaml"},
+			{"LongBareBeforeJSON", []string{"--output", "--json"}, "gomajor-report.json"},
+			{"ShortWithSpaceValue", []string{"-o", "custom.json"}, "custom.json"},
+			{"LongWithSpaceValue", []string{"--output", "custom.yaml"}, "custom.yaml"},
+			{"ShortWithEqualsValue", []string{"-o=custom.json"}, "custom.json"},
 		}
-		cfgJSON, err := parseConfig(cmdJSON)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfgJSON.OutputPath != "gomajor-report.json" {
-			t.Errorf("expected gomajor-report.json, got %s", cfgJSON.OutputPath)
-		}
-
-		// Output flag passed without value with json = false
-		cmdYAML := NewRootCmd()
-		if err := cmdYAML.ParseFlags([]string{"-o", ""}); err != nil {
-			t.Fatal(err)
-		}
-		cfgYAML, err := parseConfig(cmdYAML)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfgYAML.OutputPath != "gomajor-report.yaml" {
-			t.Errorf("expected gomajor-report.yaml, got %s", cfgYAML.OutputPath)
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := parseTestCmd(t, normalizeOutputArgs(tt.args))
+				if cfg.OutputPath != tt.want {
+					t.Errorf("args %v: OutputPath = %q, want %q", tt.args, cfg.OutputPath, tt.want)
+				}
+			})
 		}
 	})
+}
+
+func TestNormalizeOutputArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"Nil", nil, []string{}},
+		{"ShortBareEnd", []string{"-o"}, []string{"--output="}},
+		{"LongBareEnd", []string{"--output"}, []string{"--output="}},
+		{"ShortBeforeFlag", []string{"-o", "--json"}, []string{"--output=", "--json"}},
+		{"LongBeforeFlag", []string{"--output", "-a"}, []string{"--output=", "-a"}},
+		{"ShortWithValue", []string{"-o", "report.json"}, []string{"-o", "report.json"}},
+		{"ShortWithEmpty", []string{"-o", ""}, []string{"-o", ""}},
+		{"ValueNamedDashO", []string{"-f", "-o"}, []string{"-f", "-o"}},
+		{"AfterDoubleDash", []string{"--", "-o"}, []string{"--", "-o"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizeOutputArgs(tt.in)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("normalizeOutputArgs(%v) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestValidateConfigOutputPath(t *testing.T) {

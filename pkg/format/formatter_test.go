@@ -342,6 +342,39 @@ func TestPrintTextResults(t *testing.T) {
 		}
 	})
 
+	t.Run("NoColorOptionSuppressesANSI", func(t *testing.T) {
+		origNoColor := color.NoColor
+		color.NoColor = false
+		defer func() { color.NoColor = origNoColor }()
+
+		var buf bytes.Buffer
+		results := []model.SourceResult{
+			{
+				Source:     "go.mod",
+				SourceType: source.Local,
+				Dependencies: []model.DependencyInfo{
+					{
+						Module:             "github.com/foo/bar",
+						CurrentVersion:     "v1.0.0",
+						LatestMajorVersion: "v2.0.0",
+						LatestMajorPath:    "github.com/foo/bar/v2",
+						HasUpdate:          true,
+						LatestMinorVersion: "v1.2.0",
+						HasMinorUpdate:     true,
+					},
+				},
+			},
+		}
+		PrintAnalysisHeaderWithOptions(&buf, 1, false, "go.mod", true)
+		PrintTextResultsWithOptions(&buf, results, TextOptions{SingleMode: true, NoColor: true})
+		if strings.Contains(buf.String(), "\x1b[") {
+			t.Errorf("expected no ANSI escape sequences with NoColor=true, got: %q", buf.String())
+		}
+		if color.NoColor {
+			t.Error("expected global color.NoColor to remain unchanged")
+		}
+	})
+
 	t.Run("MultiMode_MultipleSources", func(t *testing.T) {
 		t.Parallel()
 		var buf bytes.Buffer
@@ -374,15 +407,6 @@ func TestPrintTextResults(t *testing.T) {
 			t.Errorf("expected github source with updates in output: %q", out)
 		}
 	})
-}
-
-func BenchmarkSanitizeTerminalString_CleanASCII(b *testing.B) {
-	s := "github.com/gin-gonic/gin/v2"
-	b.ResetTimer()
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = SanitizeTerminalString(s)
-	}
 }
 
 func BenchmarkSanitizeAndVisualLen_CleanASCII(b *testing.B) {

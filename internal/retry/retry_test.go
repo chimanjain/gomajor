@@ -201,7 +201,7 @@ func TestFetchBytes(t *testing.T) {
 		body, status, err := FetchBytes(context.Background(), server.URL, FetchOptions{
 			Client:       server.Client(),
 			MaxBytes:     1024,
-			MaxRetries:   3,
+			MaxAttempts:  3,
 			InitialDelay: time.Millisecond,
 			Headers:      headers,
 		})
@@ -221,12 +221,35 @@ func TestFetchBytes(t *testing.T) {
 		defer server.Close()
 
 		_, _, err := FetchBytes(context.Background(), server.URL, FetchOptions{
-			Client:     server.Client(),
-			MaxBytes:   10,
-			MaxRetries: 2,
+			Client:      server.Client(),
+			MaxBytes:    10,
+			MaxAttempts: 2,
 		})
 		if !errors.Is(err, ErrBodyTooLarge) {
 			t.Errorf("expected ErrBodyTooLarge, got %v", err)
+		}
+	})
+
+	t.Run("MaxAttemptsExhausted", func(t *testing.T) {
+		t.Parallel()
+		attempts := 0
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			attempts++
+			rw.WriteHeader(http.StatusBadGateway)
+		}))
+		defer server.Close()
+
+		_, status, err := FetchBytes(context.Background(), server.URL, FetchOptions{
+			Client:       server.Client(),
+			MaxBytes:     1024,
+			MaxAttempts:  3,
+			InitialDelay: time.Millisecond,
+		})
+		if err == nil {
+			t.Fatal("expected error after exhausting MaxAttempts, got nil")
+		}
+		if status != http.StatusBadGateway || attempts != 3 {
+			t.Errorf("got (status=%d, attempts=%d), want (502, 3)", status, attempts)
 		}
 	})
 }

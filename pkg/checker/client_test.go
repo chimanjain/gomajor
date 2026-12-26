@@ -1,10 +1,13 @@
 package checker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -139,6 +143,12 @@ func TestClient_WithLogger(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "GOPROXY value not supported") {
 		t.Errorf("Expected fallback warning in custom logger buffer, got: %s", logBuf.String())
 	}
+
+	logBuf.Reset()
+	_ = DefaultClient(WithLogger(logger), WithProxyURLs([]string{"https://proxy.golang.org"}))
+	if strings.Contains(logBuf.String(), "GOPROXY value not supported") {
+		t.Errorf("Expected no fallback warning when WithProxyURLs overrides GOPROXY, got: %s", logBuf.String())
+	}
 }
 
 func TestWithBaseContext(t *testing.T) {
@@ -228,7 +238,7 @@ func TestClient_Concurrency(t *testing.T) {
 	for i := range totalRequests {
 		go func(idx int) {
 			defer wg.Done()
-			_, _ = client.fetchLatestVersion(context.Background(), fmt.Sprintf("github.com/foo/bar%d", idx))
+			_, _, _ = client.fetchLatestVersionWithStatus(context.Background(), fmt.Sprintf("github.com/foo/bar%d", idx))
 		}(i)
 	}
 
@@ -433,4 +443,23 @@ func TestParseLatestInfoJSON_MissingVersion(t *testing.T) {
 	if strings.Contains(err.Error(), "%!w") || strings.Contains(err.Error(), "<nil>") {
 		t.Errorf("unexpected nil format artifact in error: %v", err)
 	}
+}
+
+func TestLatestVersionFromListReader_ScannerError(t *testing.T) {
+	t.Run("LineTooLong", func(t *testing.T) {
+		r := strings.NewReader("v1.0.0\n" + strings.Repeat("a", bufio.MaxScanTokenSize+1) + "\n")
+		_, err := latestVersionFromListReader(r)
+		if !errors.Is(err, bufio.ErrTooLong) {
+			t.Errorf("expected bufio.ErrTooLong, got %v", err)
+		}
+	})
+
+	t.Run("ReadFailure", func(t *testing.T) {
+		wantErr := errors.New("disk read failed")
+		r := io.MultiReader(strings.NewReader("v1.0.0\n"), iotest.ErrReader(wantErr))
+		_, err := latestVersionFromListReader(r)
+		if !errors.Is(err, wantErr) {
+			t.Errorf("expected %v, got %v", wantErr, err)
+		}
+	})
 }

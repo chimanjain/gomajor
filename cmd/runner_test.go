@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,16 +164,7 @@ func TestRunner(t *testing.T) {
 		}))
 		defer server.Close()
 
-		mockTransport := testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if strings.Contains(req.URL.Host, "raw.githubusercontent.com") || strings.Contains(req.URL.Host, "github.com") {
-				target, _ := url.Parse(server.URL + req.URL.Path)
-				cloned := req.Clone(req.Context())
-				cloned.URL = target
-				cloned.Host = target.Host
-				return server.Client().Transport.RoundTrip(cloned)
-			}
-			return server.Client().Transport.RoundTrip(req)
-		})
+		mockClient := testutil.NewRedirectClient(server, "raw.githubusercontent.com", "github.com")
 
 		tests := []struct {
 			name       string
@@ -231,7 +221,7 @@ func TestRunner(t *testing.T) {
 				rt := &Runtime{
 					Config:           testConfig,
 					Client:           &checker.Client{HTTPClient: server.Client(), ProxyBase: server.URL},
-					GitHubHTTPClient: &http.Client{Transport: mockTransport},
+					GitHubHTTPClient: mockClient,
 				}
 
 				singleMode := testConfig.IsSingleMode()
@@ -362,6 +352,26 @@ func TestRunner(t *testing.T) {
 		got := buf.String()
 		if !strings.Contains(got, "\r\033[KWARN something happened\n") {
 			t.Errorf("expected progress line to be cleared before log output, got %q", got)
+		}
+	})
+
+	t.Run("ProgressWriterClear", func(t *testing.T) {
+		var nilPW *progressWriter
+		nilPW.clear() // must not panic
+
+		var buf bytes.Buffer
+		pw := &progressWriter{w: &buf}
+		pw.update("\rChecking dependencies... [1/3]", false)
+		pw.clear()
+		if !strings.HasSuffix(buf.String(), "\r\033[K") {
+			t.Errorf("expected active progress line to be cleared, got %q", buf.String())
+		}
+
+		// Calling clear again when inactive must not write anything else.
+		before := buf.String()
+		pw.clear()
+		if buf.String() != before {
+			t.Errorf("expected no-op on inactive progressWriter, got %q (was %q)", buf.String(), before)
 		}
 	})
 }

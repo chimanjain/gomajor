@@ -29,7 +29,7 @@ func (e *HTTPStatusError) Error() string {
 type FetchOptions struct {
 	Client       *http.Client
 	MaxBytes     int64
-	MaxRetries   uint
+	MaxAttempts  uint // total attempts including the initial request (0 treated as 1)
 	InitialDelay time.Duration
 	Headers      http.Header
 }
@@ -55,7 +55,7 @@ func FetchBytes(ctx context.Context, rawURL string, opts FetchOptions) ([]byte, 
 
 	var lastStatus int
 	attempt := 0
-	body, err := Do(ctx, opts.MaxRetries, opts.InitialDelay, func() ([]byte, error) {
+	body, err := Do(ctx, opts.MaxAttempts, opts.InitialDelay, func() ([]byte, error) {
 		req := baseReq
 		if attempt > 0 {
 			req = baseReq.Clone(ctx)

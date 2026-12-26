@@ -108,12 +108,3 @@ func TestProviderParse(t *testing.T) {
 		}
 	})
 }
-
-func BenchmarkSanitizeURL_Clean(b *testing.B) {
-	url := "https://raw.githubusercontent.com/owner/repo/main/go.mod"
-	b.ResetTimer()
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = SanitizeURL(url)
-	}
-}

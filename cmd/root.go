@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/chimanjain/gomajor/internal/safefs"
 	"github.com/chimanjain/gomajor/pkg/checker"
 	"github.com/chimanjain/gomajor/pkg/config"
 	"github.com/chimanjain/gomajor/pkg/format"
@@ -99,12 +100,40 @@ func Execute() {
 	err := func() error {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		return NewRootCmd().ExecuteContext(ctx)
+		cmd := NewRootCmd()
+		cmd.SetArgs(normalizeOutputArgs(os.Args[1:]))
+		return cmd.ExecuteContext(ctx)
 	}()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, format.SanitizeTerminalString(err.Error()))
 		os.Exit(1)
 	}
+}
+
+// normalizeOutputArgs rewrites bare -o / --output flags (at the end of args or
+// immediately followed by another flag) to --output= so they trigger the
+// default report filename without breaking space-separated "-o report.json",
+// which pflag's NoOptDefVal would otherwise treat as a positional argument.
+func normalizeOutputArgs(args []string) []string {
+	out := make([]string, len(args))
+	copy(out, args)
+	for i := 0; i < len(out); i++ {
+		arg := out[i]
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "-f", "--file", "-m", "--max-probe", "-c", "--config", "-g", "--github":
+			i++
+		case "-o", "--output":
+			if i+1 >= len(out) || (strings.HasPrefix(out[i+1], "-") && out[i+1] != "-") {
+				out[i] = "--output="
+			} else {
+				i++
+			}
+		}
+	}
+	return out
 }
 
 func parseConfig(cmd *cobra.Command) (*config.Config, error) {
@@ -117,25 +146,31 @@ func parseConfig(cmd *cobra.Command) (*config.Config, error) {
 		return nil, errors.New("--file cannot be combined with --config or --github")
 	}
 
+	var data []byte
+	var err error
 	if !configExplicit && configPath == "" && !fileExplicit && !githubExplicit {
-		if _, err := os.Stat("gomajor.yaml"); err == nil {
+		data, err = safefs.ReadLimitedFile("gomajor.yaml", config.ConfigMaxBytes)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("reading config file gomajor.yaml: %w", err)
+			}
+			data = nil
+		} else {
 			configPath = "gomajor.yaml"
+		}
+	} else if configPath != "" {
+		data, err = safefs.ReadLimitedFile(configPath, config.ConfigMaxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("reading config file %s: %w", configPath, err)
 		}
 	}
 
 	var fileYamlCfg config.YAMLConfig
 	if configPath != "" {
-		data, err := os.ReadFile(configPath)
-		if err != nil {
-			if configExplicit || !os.IsNotExist(err) {
-				return nil, fmt.Errorf("reading config file %s: %w", configPath, err)
-			}
-		} else {
-			dec := yaml.NewDecoder(bytes.NewReader(data))
-			dec.KnownFields(true)
-			if err := dec.Decode(&fileYamlCfg); err != nil && !errors.Is(err, io.EOF) {
-				return nil, fmt.Errorf("parsing config file %s: %w", configPath, err)
-			}
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(&fileYamlCfg); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parsing config file %s: %w", configPath, err)
 		}
 	}
 
@@ -145,38 +180,14 @@ func parseConfig(cmd *cobra.Command) (*config.Config, error) {
 	cfg.ConfigPath = configPath
 
 	// Strict config merging: CLI flag (explicitly set) > YAML file > Defaults
-	mergeBool := func(flag string, fileVal *bool) bool {
-		if cmd.Flags().Changed(flag) {
-			val, _ := cmd.Flags().GetBool(flag)
-			return val
-		}
-		if fileVal != nil {
-			return *fileVal
-		}
-		val, _ := cmd.Flags().GetBool(flag)
-		return val
-	}
+	cfg.CheckAll = mergeFlag(cmd, "all", fileYamlCfg.All, cmd.Flags().GetBool)
+	cfg.JSONOutput = mergeFlag(cmd, "json", fileYamlCfg.JSON, cmd.Flags().GetBool)
+	cfg.NoColor = mergeFlag(cmd, "no-color", fileYamlCfg.NoColor, cmd.Flags().GetBool)
+	cfg.Verbose = mergeFlag(cmd, "verbose", fileYamlCfg.Verbose, cmd.Flags().GetBool)
+	cfg.Minor = mergeFlag(cmd, "minor", fileYamlCfg.Minor, cmd.Flags().GetBool)
+	cfg.Major = mergeFlag(cmd, "major", fileYamlCfg.Major, cmd.Flags().GetBool)
 
-	mergeInt := func(flag string, fileVal *int) int {
-		if cmd.Flags().Changed(flag) {
-			val, _ := cmd.Flags().GetInt(flag)
-			return val
-		}
-		if fileVal != nil {
-			return *fileVal
-		}
-		val, _ := cmd.Flags().GetInt(flag)
-		return val
-	}
-
-	cfg.CheckAll = mergeBool("all", fileYamlCfg.All)
-	cfg.JSONOutput = mergeBool("json", fileYamlCfg.JSON)
-	cfg.NoColor = mergeBool("no-color", fileYamlCfg.NoColor)
-	cfg.Verbose = mergeBool("verbose", fileYamlCfg.Verbose)
-	cfg.Minor = mergeBool("minor", fileYamlCfg.Minor)
-	cfg.Major = mergeBool("major", fileYamlCfg.Major)
-
-	cfg.MaxProbe = mergeInt("max-probe", fileYamlCfg.MaxProbe)
+	cfg.MaxProbe = mergeFlag(cmd, "max-probe", fileYamlCfg.MaxProbe, cmd.Flags().GetInt)
 	if cfg.MaxProbe < 1 {
 		return nil, fmt.Errorf("invalid max-probe %d: must be at least 1", cfg.MaxProbe)
 	}
@@ -210,6 +221,14 @@ func parseConfig(cmd *cobra.Command) (*config.Config, error) {
 	cfg.GitHubRepos = append(cfg.GitHubRepos, cliGithub...)
 
 	return cfg, nil
+}
+
+func mergeFlag[T any](cmd *cobra.Command, flag string, fileVal *T, get func(string) (T, error)) T {
+	if cmd.Flags().Changed(flag) || fileVal == nil {
+		val, _ := get(flag)
+		return val
+	}
+	return *fileVal
 }
 
 // validateConfigOutputPath validates that output paths specified in configuration

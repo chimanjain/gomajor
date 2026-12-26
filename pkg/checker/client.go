@@ -38,12 +38,13 @@ type Client struct {
 	Logger       *slog.Logger
 	BaseContext  context.Context
 
-	proxyTargets   []proxyTarget
-	proxyOff       bool
-	latestCache    sync.Map // maps modPath to latest version found
-	sfGroup        singleflight.Group
-	sem            chan struct{}
-	privateMatcher privateModuleMatcher
+	proxyTargets    []proxyTarget
+	proxyOff        bool
+	proxyOverridden bool
+	latestCache     sync.Map // maps modPath to latest version found
+	sfGroup         singleflight.Group
+	sem             chan struct{}
+	privateMatcher  privateModuleMatcher
 }
 
 type proxyTarget struct {
@@ -160,11 +161,12 @@ func DefaultClient(opts ...Option) *Client {
 		}
 	}
 
+	c.proxyOverridden = false
 	for _, opt := range opts {
 		opt(c)
 	}
 
-	if c.Logger != nil {
+	if c.Logger != nil && !c.proxyOverridden {
 		if c.proxyOff {
 			c.Logger.Debug("GOPROXY=off: module proxy lookups disabled")
 		} else if hasFallback && fallbackVal != "" {
@@ -185,6 +187,11 @@ const (
 	fetchAbort
 )
 
+func normalizeProxyURL(raw string) (string, bool) {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return u, u != "" && isAllowedProxyURL(u)
+}
+
 // latestVersion returns the latest released version for a module path from the
 // Go proxy. Returns ("", false) if nothing is found or an error occurs.
 func (c *Client) latestVersion(ctx context.Context, modPath string) (string, bool) {
@@ -202,7 +209,7 @@ func (c *Client) latestVersion(ctx context.Context, modPath string) (string, boo
 			baseCtx = context.Background()
 		}
 		targetCount := max(1, len(c.proxyTargets), len(c.ProxyURLs))
-		budget := (config.HTTPTimeout*time.Duration(config.HTTPMaxRetries) + time.Second) * time.Duration(targetCount)
+		budget := (config.HTTPTimeout*time.Duration(config.HTTPMaxAttempts) + time.Second) * time.Duration(targetCount)
 		fetchCtx, cancel := context.WithTimeout(baseCtx, budget)
 		defer cancel()
 		version, ok, cacheNegative := c.fetchLatestVersionWithStatus(fetchCtx, modPath)
@@ -225,12 +232,6 @@ func (c *Client) latestVersion(ctx context.Context, modPath string) (string, boo
 	case <-ctx.Done():
 		return "", false
 	}
-}
-
-// fetchLatestVersion performs the actual HTTP request to the Go proxy.
-func (c *Client) fetchLatestVersion(ctx context.Context, modPath string) (string, bool) {
-	ver, ok, _ := c.fetchLatestVersionWithStatus(ctx, modPath)
-	return ver, ok
 }
 
 func (c *Client) resolveProxyTargets() ([]proxyTarget, bool) {
@@ -342,7 +343,7 @@ func (c *Client) fetchFromProxy(ctx context.Context, proxyURL, escaped string) (
 	body, _, err := retry.FetchBytes(ctx, rawURL, retry.FetchOptions{
 		Client:       c.HTTPClient,
 		MaxBytes:     config.ProxyResponseMaxBytes,
-		MaxRetries:   uint(config.HTTPMaxRetries),
+		MaxAttempts:  uint(config.HTTPMaxAttempts),
 		InitialDelay: config.HTTPRetryInitialDelay,
 	})
 	if err == nil {
@@ -392,10 +393,10 @@ func WithProxyURLs(urls []string) Option {
 	return func(c *Client) {
 		closeProxyTargets(c.proxyTargets)
 		c.proxyOff = false
+		c.proxyOverridden = true
 		var secureURLs []string
-		for _, u := range urls {
-			u = strings.TrimRight(strings.TrimSpace(u), "/")
-			if u != "" && isAllowedProxyURL(u) {
+		for _, raw := range urls {
+			if u, ok := normalizeProxyURL(raw); ok {
 				secureURLs = append(secureURLs, u)
 			}
 		}

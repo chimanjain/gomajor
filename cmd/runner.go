@@ -41,13 +41,26 @@ type progressWriter struct {
 	active bool
 }
 
-func (p *progressWriter) Write(b []byte) (int, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *progressWriter) clearLocked() {
 	if p.active {
 		_, _ = io.WriteString(p.w, "\r\033[K")
 		p.active = false
 	}
+}
+
+func (p *progressWriter) clear() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clearLocked()
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clearLocked()
 	return p.w.Write(b)
 }
 
@@ -76,14 +89,6 @@ func runChecker(ctx context.Context, rt *Runtime, singleMode bool) error {
 		defer rt.Client.Close()
 	}
 
-	origNoColor := color.NoColor
-	defer func() {
-		color.NoColor = origNoColor
-	}()
-	if rt.Config.NoColor {
-		color.NoColor = true
-	}
-
 	// GitHub repo normalisation and deduplication is handled inside
 	// engine.RunMultiSources via normalizeSources. Pass raw values through.
 
@@ -92,7 +97,12 @@ func runChecker(ctx context.Context, rt *Runtime, singleMode bool) error {
 		if pw == nil {
 			pw = &progressWriter{w: rt.Err}
 		}
-		prefix := color.HiBlackString("Checking dependencies...")
+		defer pw.clear()
+		prefixColor := color.New(color.FgHiBlack)
+		if rt.Config.NoColor {
+			prefixColor.DisableColor()
+		}
+		prefix := prefixColor.Sprint("Checking dependencies...")
 		rt.OnProgress = func(completed, total int) {
 			done := completed == total
 			line := fmt.Sprintf("\r%s [%d/%d]", prefix, completed, total)
@@ -132,7 +142,7 @@ func runChecker(ctx context.Context, rt *Runtime, singleMode bool) error {
 					count++
 				}
 			}
-			format.PrintAnalysisHeader(rt.Out, count, rt.Config.CheckAll, path)
+			format.PrintAnalysisHeaderWithOptions(rt.Out, count, rt.Config.CheckAll, path, rt.Config.NoColor)
 		}
 		results, err = eng.RunParsedSources(ctx, []source.ParsedSource{parsed})
 	} else {
@@ -162,6 +172,10 @@ func writeOutput(rt *Runtime, results []model.SourceResult, singleMode bool) err
 
 	// Use rt.Config.Minor directly: the client was constructed with the correct
 	// WithDisableMinor option, so rt.Config.Minor is the single source of truth.
-	format.PrintTextResults(rt.Out, results, singleMode, !rt.Config.Minor)
+	format.PrintTextResultsWithOptions(rt.Out, results, format.TextOptions{
+		SingleMode:   singleMode,
+		DisableMinor: !rt.Config.Minor,
+		NoColor:      rt.Config.NoColor,
+	})
 	return nil
 }
