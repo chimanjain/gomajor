@@ -66,6 +66,16 @@ func TestURL(t *testing.T) {
 			expected: "error using [REDACTED_TOKEN]",
 		},
 		{
+			name:     "GHPTokenInURLPath",
+			input:    "https://example.com/ghp_1234567890abcdefghijklmnopqrstuvwxyz/repo",
+			expected: "https://example.com/[REDACTED_TOKEN]/repo",
+		},
+		{
+			name:     "FineGrainedPATInURLPath",
+			input:    "https://example.com/github_pat_11AAAAAAA0123456789012345678901234567890123456789012345678901234567890123456789012/repo",
+			expected: "https://example.com/[REDACTED_TOKEN]/repo",
+		},
+		{
 			name:     "WindowsPathNoCredentials",
 			input:    `C:\Users\admin\go\pkg\mod\github.com\foo@v1.0.0\go.mod`,
 			expected: `C:\Users\admin\go\pkg\mod\github.com\foo@v1.0.0\go.mod`,
@@ -112,9 +122,9 @@ func TestSingleURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := SingleURL(tt.input)
+			got := singleURL(tt.input)
 			if got != tt.expected {
-				t.Errorf("SingleURL(%q) = %q, want %q", tt.input, got, tt.expected)
+				t.Errorf("singleURL(%q) = %q, want %q", tt.input, got, tt.expected)
 			}
 		})
 	}

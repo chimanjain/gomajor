@@ -22,6 +22,11 @@ type CalculationMetadata struct {
 }
 
 // DependencyInfo holds information about a specific checked dependency.
+//
+// Schema note: LatestMajorVersion and LatestMajorPath intentionally omit
+// `omitempty` to preserve compatibility with existing JSON/YAML consumers,
+// whereas LatestMinorVersion and HasMinorUpdate use `omitempty`. Consider
+// aligning these tags in a future versioned schema change (e.g. v2).
 type DependencyInfo struct {
 	Module              string `yaml:"module" json:"module"`
 	CurrentVersion      string `yaml:"current_version" json:"current_version"`

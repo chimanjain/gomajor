@@ -74,7 +74,7 @@ gomajor -o report.json
 | `--max-probe` | `-m` | Max subsequent major versions to probe | `5` | `gomajor -m 10` |
 | `--minor` | | Toggle minor version updates checking | `true` | `gomajor --minor=false` |
 | `--major` | | Toggle major version upgrades checking | `true` | `gomajor --major=false` |
-| `--config` | `-c` | Path to multi-source YAML config file | `"gomajor.yaml"` | `gomajor -c my-config.yaml` |
+| `--config` | `-c` | Path to multi-source YAML config file | `""` (auto-detects `gomajor.yaml` unless `-f` or `-g` is set) | `gomajor -c my-config.yaml` |
 | `--github` | `-g` | Direct comma-separated GitHub repositories | `""` | `gomajor -g owner/repo` |
 | `--output` | `-o` | Save results to a structured YAML or JSON report file (format auto-detected via file extension, e.g., `.json` or `.yaml`) | `""` | `gomajor -o report.json` |
 | `--json` | | Format reports and stdout data in JSON | `false` | `gomajor --json` |
@@ -85,7 +85,7 @@ gomajor -o report.json
 
 ### Multi-Source Checking (`gomajor.yaml`)
 
-Define multiple local directories and remote GitHub repositories to analyze in a single run. GoMajor automatically detects and loads `gomajor.yaml` in the current working directory, or you can specify a custom path using the `--config` / `-c` flag.
+Define multiple local directories and remote GitHub repositories to analyze in a single run. GoMajor automatically detects and loads `gomajor.yaml` in the current working directory unless `--file` (`-f`) or `--github` (`-g`) is passed, or you can specify a custom path using the `--config` (`-c`) flag. Note that `--file` cannot be combined with `--config` or `--github`.
 
 ```yaml
 local:

@@ -104,6 +104,32 @@ func TestGetGithubRawURLs(t *testing.T) {
 			},
 		},
 		{
+			name:  "shorthand domain owner repo case insensitive",
+			input: "GitHub.com/owner/repo",
+			want: []string{
+				"https://raw.githubusercontent.com/owner/repo/main/go.mod",
+				"https://raw.githubusercontent.com/owner/repo/master/go.mod",
+			},
+		},
+		{
+			name:  "shorthand empty repo after dot git",
+			input: "owner/.git",
+			want:  nil,
+		},
+		{
+			name:  "url empty repo after dot git",
+			input: "https://github.com/owner/.git",
+			want:  nil,
+		},
+		{
+			name:  "raw subdomain not treated as raw host",
+			input: "https://foo.raw.githubusercontent.com/owner/repo/main/go.mod",
+			want: []string{
+				"https://raw.githubusercontent.com/owner/repo/main/go.mod",
+				"https://raw.githubusercontent.com/owner/repo/master/go.mod",
+			},
+		},
+		{
 			name:  "shorthand owner repo",
 			input: "owner/repo",
 			want: []string{
@@ -465,6 +491,13 @@ func TestResolveGithubToken(t *testing.T) {
 		t.Setenv("GITHUB_PAT", "")
 		if tok := resolveGithubToken(nil); tok != "gh-env-token" {
 			t.Errorf("resolveGithubToken with GH_TOKEN = %q, want gh-env-token", tok)
+		}
+	})
+
+	t.Run("GithubTokenTrimmed", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "  trimmed-token \n")
+		if tok := resolveGithubToken(nil); tok != "trimmed-token" {
+			t.Errorf("resolveGithubToken trimmed = %q, want trimmed-token", tok)
 		}
 	})
 

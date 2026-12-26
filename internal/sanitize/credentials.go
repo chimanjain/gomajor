@@ -20,15 +20,18 @@ func URL(raw string) string {
 		return raw
 	}
 
-	// Fast path: clean single URL with scheme and no spaces or surrounding punctuation
+	// Fast path: clean single URL with scheme, no spaces/surrounding punctuation,
+	// and no potential GitHub token prefixes embedded in the URL path.
 	if (strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://")) &&
-		!strings.ContainsAny(raw, " \t\n\r\"'[]<>,@?") {
+		!strings.ContainsAny(raw, " \t\n\r\"'[]<>,@?") &&
+		!strings.Contains(raw, "gh") &&
+		!strings.Contains(raw, "github_pat") {
 		return raw
 	}
 
 	sanitized := raw
 	if strings.Contains(sanitized, "http://") || strings.Contains(sanitized, "https://") {
-		sanitized = urlRegex.ReplaceAllStringFunc(sanitized, SingleURL)
+		sanitized = urlRegex.ReplaceAllStringFunc(sanitized, singleURL)
 	}
 	if strings.Contains(sanitized, "@") {
 		sanitized = schemelessUserPassRegex.ReplaceAllString(sanitized, "${1}redacted@${3}")
@@ -44,8 +47,7 @@ func URL(raw string) string {
 	return sanitized
 }
 
-// SingleURL sanitizes a single parsed HTTP/HTTPS URL.
-func SingleURL(raw string) string {
+func singleURL(raw string) string {
 	if !strings.Contains(raw, "@") && !strings.Contains(raw, "?") {
 		return raw
 	}
@@ -66,7 +68,7 @@ func SingleURL(raw string) string {
 		q := u.Query()
 		queryModified := false
 		for key := range q {
-			if IsSensitiveParam(key) {
+			if isSensitiveParam(key) {
 				q.Set(key, "REDACTED")
 				queryModified = true
 			}
@@ -83,8 +85,7 @@ func SingleURL(raw string) string {
 	return u.String()
 }
 
-// IsSensitiveParam reports whether the query parameter key is a secret or token.
-func IsSensitiveParam(key string) bool {
+func isSensitiveParam(key string) bool {
 	lower := strings.ToLower(key)
 	switch lower {
 	case "key", "api_key", "apikey", "pat", "pass", "pwd", "bearer", "sig", "signature", "jwt", "session", "sessionid", "hash":

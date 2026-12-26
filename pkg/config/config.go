@@ -36,8 +36,9 @@ const (
 	// HTTPRetryInitialDelay is the initial delay between retry attempts.
 	HTTPRetryInitialDelay = 100 * time.Millisecond
 
-	// HTTPMaxRetries is the maximum number of retry attempts.
-	HTTPMaxRetries = 3
+	// HTTPMaxAttempts is the maximum total number of HTTP request attempts
+	// (including the initial attempt and any retries).
+	HTTPMaxAttempts = 3
 
 	// DefaultMaxProbe is the default maximum number of major versions to probe.
 	DefaultMaxProbe = 5
@@ -55,6 +56,10 @@ const (
 	// GitHubModMaxBytes is the maximum number of bytes read when fetching a
 	// remote go.mod file from GitHub, guarding against memory exhaustion.
 	GitHubModMaxBytes = 5 * MB
+
+	// ConfigMaxBytes is the maximum number of bytes read when loading a
+	// YAML configuration file, guarding against memory exhaustion and hangs.
+	ConfigMaxBytes = 1 * MB
 
 	// LocalModMaxBytes is the maximum number of bytes read when loading a
 	// local go.mod file, guarding against memory exhaustion and infinite stream hangs.

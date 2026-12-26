@@ -72,11 +72,14 @@ func TestConstants(t *testing.T) {
 	if HTTPTimeout != 10*time.Second {
 		t.Errorf("HTTPTimeout = %v, want 10s", HTTPTimeout)
 	}
-	if HTTPMaxRetries != 3 {
-		t.Errorf("HTTPMaxRetries = %d, want 3", HTTPMaxRetries)
+	if HTTPMaxAttempts != 3 {
+		t.Errorf("HTTPMaxAttempts = %d, want 3", HTTPMaxAttempts)
 	}
 	if HTTPMaxIdleConns != 100 || HTTPMaxIdleConnsPerHost != 100 {
 		t.Errorf("HTTPMaxIdleConns/PerHost = (%d, %d), want (100, 100)", HTTPMaxIdleConns, HTTPMaxIdleConnsPerHost)
+	}
+	if ConfigMaxBytes != 1*MB {
+		t.Errorf("ConfigMaxBytes = %d, want %d", ConfigMaxBytes, 1*MB)
 	}
 	if LocalModMaxBytes != 5*MB {
 		t.Errorf("LocalModMaxBytes = %d, want %d", LocalModMaxBytes, 5*MB)

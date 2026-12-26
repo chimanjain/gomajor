@@ -150,7 +150,7 @@ func getGithubRawURLs(input string) []string {
 			return nil
 		}
 
-		if strings.Contains(u.Host, "raw.githubusercontent.com") {
+		if strings.EqualFold(u.Hostname(), "raw.githubusercontent.com") {
 			if strings.EqualFold(u.Scheme, "http") {
 				u.Scheme = "https"
 			}
@@ -163,6 +163,9 @@ func getGithubRawURLs(input string) []string {
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 		if len(parts) >= 2 && parts[0] != "" {
 			owner, repo := parts[0], strings.TrimSuffix(parts[1], ".git")
+			if repo == "" {
+				return nil
+			}
 			if len(parts) >= 5 && parts[2] == "blob" {
 				return []string{fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s/%s", owner, repo, parts[3], strings.Join(parts[4:], "/"))}
 			}
@@ -177,11 +180,15 @@ func getGithubRawURLs(input string) []string {
 		return nil
 	}
 
-	trimmed := strings.TrimPrefix(strings.Trim(input, "/"), "github.com/")
+	trimmed := strings.Trim(input, "/")
+	const ghPrefix = "github.com/"
+	if len(trimmed) >= len(ghPrefix) && strings.EqualFold(trimmed[:len(ghPrefix)], ghPrefix) {
+		trimmed = trimmed[len(ghPrefix):]
+	}
 	parts := strings.Split(trimmed, "/")
 	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
 		owner, repo := parts[0], strings.TrimSuffix(parts[1], ".git")
-		if !strings.ContainsAny(owner, " \t\n\r/\\:@?#") && !strings.ContainsAny(repo, " \t\n\r/\\:@?#") {
+		if repo != "" && !strings.ContainsAny(owner, " \t\n\r/\\:@?#") && !strings.ContainsAny(repo, " \t\n\r/\\:@?#") {
 			return rawModCandidates(owner, repo)
 		}
 	}
@@ -196,25 +203,16 @@ func rawModCandidates(owner, repo string) []string {
 	}
 }
 
-// parseGithubModWithResolver parses GitHub mod content using a custom URL resolver function.
-func parseGithubModWithResolver(ctx context.Context, httpClient *http.Client, pathOrURL string, resolver func(string) []string) (ParsedSource, error) {
-	content, resolvedURL, err := FetchGithubModWithResolver(ctx, httpClient, pathOrURL, resolver)
-	if err != nil {
-		return ParsedSource{}, err
-	}
-	return parseModContent(resolvedURL, GitHub, content)
-}
-
 // resolveGithubToken extracts a token from the URL user-info field, falling
 // back to the GITHUB_TOKEN, GH_TOKEN, and GITHUB_PAT environment variables.
 func resolveGithubToken(u *url.URL) string {
 	if u != nil && u.User != nil {
 		if passwd, ok := u.User.Password(); ok {
-			return passwd
+			return strings.TrimSpace(passwd)
 		}
-		return u.User.Username()
+		return strings.TrimSpace(u.User.Username())
 	}
-	return cmp.Or(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_PAT"))
+	return strings.TrimSpace(cmp.Or(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_PAT")))
 }
 
 // resolveTokenHost returns the hostname that a URL-embedded token was scoped to.
@@ -265,6 +263,7 @@ func urlHostMatches(targetURL, wantHost string) bool {
 
 func doFetchURL(ctx context.Context, client *http.Client, u string, withAuth bool, token string) ([]byte, int, error) {
 	var headers http.Header
+	token = strings.TrimSpace(token)
 	if withAuth && token != "" {
 		headers = http.Header{}
 		if strings.Contains(token, " ") {
@@ -277,7 +276,7 @@ func doFetchURL(ctx context.Context, client *http.Client, u string, withAuth boo
 	return retry.FetchBytes(ctx, u, retry.FetchOptions{
 		Client:       client,
 		MaxBytes:     config.GitHubModMaxBytes,
-		MaxRetries:   uint(config.HTTPMaxRetries),
+		MaxAttempts:  uint(config.HTTPMaxAttempts),
 		InitialDelay: config.HTTPRetryInitialDelay,
 		Headers:      headers,
 	})

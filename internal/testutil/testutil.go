@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,25 @@ func WriteConfigFile(t *testing.T, dir, filename, content string) string {
 		t.Fatalf("testutil.WriteConfigFile: %v", err)
 	}
 	return p
+}
+
+// NewRedirectClient returns an *http.Client that forwards requests matching
+// any substring in hosts to server.URL, preserving the request path.
+func NewRedirectClient(server *httptest.Server, hosts ...string) *http.Client {
+	return &http.Client{
+		Transport: RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			for _, h := range hosts {
+				if strings.Contains(req.URL.Host, h) {
+					target, _ := url.Parse(server.URL + req.URL.Path)
+					cloned := req.Clone(req.Context())
+					cloned.URL = target
+					cloned.Host = target.Host
+					return server.Client().Transport.RoundTrip(cloned)
+				}
+			}
+			return server.Client().Transport.RoundTrip(req)
+		}),
+	}
 }
 
 // NewMockProxy creates an httptest.Server serving Go module proxy responses

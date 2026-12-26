@@ -122,14 +122,6 @@ func (e *Engine) checkUniqueDeps(ctx context.Context, uniqueKeys []depKey) (map[
 	if len(uniqueKeys) == 0 {
 		return nil, nil
 	}
-	if len(uniqueKeys) == 1 {
-		k := uniqueKeys[0]
-		info := e.opts.Client.Check(ctx, k.modPath, k.version, e.opts.MaxProbe)
-		if e.opts.OnProgress != nil {
-			e.opts.OnProgress(1, 1)
-		}
-		return map[depKey]model.DependencyInfo{k: info}, nil
-	}
 
 	results := make([]model.DependencyInfo, len(uniqueKeys))
 	g, gCtx := errgroup.WithContext(ctx)

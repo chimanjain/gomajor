@@ -1,13 +1,11 @@
 package source
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 
+	"github.com/chimanjain/gomajor/internal/safefs"
 	"github.com/chimanjain/gomajor/internal/sanitize"
 	"github.com/chimanjain/gomajor/pkg/config"
 	"github.com/chimanjain/gomajor/pkg/model"
@@ -69,7 +67,11 @@ func (p GitHubProvider) Name() string { return SanitizeURL(p.PathOrURL) }
 func (p GitHubProvider) Type() Type   { return GitHub }
 func (p GitHubProvider) Parse(ctx context.Context, httpClient *http.Client) (ParsedSource, error) {
 	if p.URLResolver != nil {
-		return parseGithubModWithResolver(ctx, httpClient, p.PathOrURL, p.URLResolver)
+		content, resolvedURL, err := FetchGithubModWithResolver(ctx, httpClient, p.PathOrURL, p.URLResolver)
+		if err != nil {
+			return ParsedSource{}, err
+		}
+		return parseModContent(resolvedURL, GitHub, content)
 	}
 	return ParseGithubMod(ctx, httpClient, p.PathOrURL)
 }
@@ -77,35 +79,10 @@ func (p GitHubProvider) Parse(ctx context.Context, httpClient *http.Client) (Par
 // ParseLocalMod reads and parses a local go.mod file, verifying that the target
 // is a regular file and guarding against memory exhaustion and infinite stream hangs.
 func ParseLocalMod(path string) (ParsedSource, error) {
-	fi, err := os.Stat(path)
+	content, err := safefs.ReadLimitedFile(path, config.LocalModMaxBytes)
 	if err != nil {
 		return ParsedSource{}, fmt.Errorf("reading file: %w", err)
 	}
-	if !fi.Mode().IsRegular() {
-		return ParsedSource{}, fmt.Errorf("reading file: target is not a regular file: %s", path)
-	}
-	if fi.Size() > config.LocalModMaxBytes {
-		return ParsedSource{}, fmt.Errorf("reading file: file exceeds maximum allowed size (%d bytes): %s", config.LocalModMaxBytes, path)
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return ParsedSource{}, fmt.Errorf("reading file: %w", err)
-	}
-	defer f.Close()
-
-	var buf bytes.Buffer
-	if fi.Size() > 0 {
-		buf.Grow(int(min(fi.Size(), config.LocalModMaxBytes)) + 1)
-	}
-	if _, err := buf.ReadFrom(io.LimitReader(f, config.LocalModMaxBytes+1)); err != nil {
-		return ParsedSource{}, fmt.Errorf("reading file: %w", err)
-	}
-	content := buf.Bytes()
-	if int64(len(content)) > config.LocalModMaxBytes {
-		return ParsedSource{}, fmt.Errorf("reading file: file exceeds maximum allowed size (%d bytes): %s", config.LocalModMaxBytes, path)
-	}
-
 	return parseModContent(path, Local, content)
 }
 
