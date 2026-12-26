@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [1.11.0] - 2026-12-26
+
+### Added
+
+- **Safe Bounded File Reading (`internal/safefs`)**: Added `ReadLimitedFile` and `ReadLimited` helpers to verify regular files, enforce size limits, and guard against stat/open TOCTOU races and memory exhaustion.
+- **Shared Retry & HTTP Client (`internal/retry`)**: Added an internal exponential backoff package (`retry.go`) and shared HTTP retry helper (`http.go`) with `ErrBodyTooLarge` and `HTTPStatusError`.
+- **`file://` GOPROXY Support**: Added local file-based Go module proxy resolution in `pkg/checker/fileproxy.go` (including Windows drive-letter URL path handling) and improved `GOPROXY`/v0 handling.
+- **`GH_TOKEN` Support**: Added `GH_TOKEN` alongside `GITHUB_TOKEN` and `GITHUB_PAT` for authenticating private GitHub `go.mod` requests.
+- **Cross-Platform CI & Build Support**: Expanded `.github/workflows/test.yml` to a matrix of `ubuntu-latest` and `windows-latest`, and updated `Makefile` for Windows `BINARY_NAME`, `RACE_FLAG`, and `clean` handling.
+
+### Changed
+
+- **Package Modularization**: Split `pkg/checker` into `client.go`, `fileproxy.go`, `private.go`, and `transport.go`; split `pkg/format` into `report.go` and `table.go`; extracted `internal/sanitize` (`credentials.go`, `terminal.go`); removed `pkg/constants`; and added `internal/testutil`.
+- **Dependency Cleanup & Upgrades**: Removed `github.com/spf13/viper` and `github.com/cenkalti/backoff/v7` (along with their indirect dependencies), updated Go from `1.26.0` to `1.27.0`, upgraded `go.yaml.in/yaml` to `v4.0.0`, and bumped `golang.org/x/mod` (`v0.44.0`), `golang.org/x/sync` (`v0.25.0`), and `golang.org/x/text` (`v0.45.0`).
+- **Security Hardening**: Hardened URL and file parsing, strict YAML config decoding (`KnownFields(true)` with bounded reads), credential sanitization, and HTTPS enforcement for Go module proxies (allowing HTTP only for loopback hosts).
+- **CI, Tooling & Test Coverage**: Upgraded `golangci-lint-action` to `v10.0.0`, grouped Dependabot updates in `.github/dependabot.yml`, and expanded unit test coverage across packages.
+- **Documentation**: Updated install paths for `cmd/gomajor` and documented `GH_TOKEN` as well as the 5MB `go.mod` and 10MB proxy response size limits in `README.md`.
+
+### Fixed
+
+- **Bare `--output` / `-o` Flag Handling**: Added `normalizeOutputArgs` in `cmd/root.go` so bare `-o`/`--output` triggers the default report filename without breaking space-separated `-o report.json` arguments.
+- **`--no-color` Palette Isolation**: Added `PrintTextResultsWithOptions` and `PrintAnalysisHeaderWithOptions` in `pkg/format` using a per-call `palette` instead of mutating the global `color.NoColor` setting.
+
+---
+
 ## [1.10.0] - 2026-08-16
 
 ### Added
